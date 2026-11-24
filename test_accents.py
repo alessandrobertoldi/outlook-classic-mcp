@@ -48,7 +48,9 @@ _STAMP = dt.datetime.now().strftime("accent_test_%Y%m%d_%H%M%S")
 TEST_FOLDER = server.SAVE_FOLDERS[0] / _STAMP                       # where the server saves files
 if not server.ATTACH_FOLDERS:
     sys.exit("config.json needs \"attach_folders\" for this test (the test attaches files to drafts).")
-ATTACH_FOLDER = server.ATTACH_FOLDERS[0] / _STAMP                   # where the test puts files to attach
+# where the test puts files to attach: its own name, so the test also runs when the first save folder and the first
+# attach folder are the same folder (not advised, see the README, but a legitimate configuration)
+ATTACH_FOLDER = server.ATTACH_FOLDERS[0] / (_STAMP + "_attach")
 
 
 def sha(p: Path) -> str:
@@ -79,6 +81,35 @@ async def check_saved_draft(name: str, eid: str) -> None:
     results.append((name + ": UTF-8 and HTML without signs", ok, "" if ok else f"InternetCodepage={cp} html={html[:200]}"))
 
 
+async def real_mails(unread_only: bool = False) -> list[dict]:
+    """The recent REAL mail of the Inbox, newest first. Delivery reports, read receipts and automatic notices sit in
+    the Inbox like mail but have no sender address: they cannot be replied to nor saved as mail, so the checks that
+    need "a received mail" skip them."""
+    recent = await server.list_mail(days=7, limit=25, unread_only=unread_only)
+    return [m for m in recent if "@" in (m.get("from") or "")]
+
+
+async def check_saved_recipients(name: str, eid: str, answer: dict, expected: list[str] | None = None) -> None:
+    """The recipients Outlook really stored in the draft: all resolved (what Ctrl+K checks), and the same the tool
+    reported. A draft with an unresolved recipient bounces when the user sends it."""
+    def f():
+        return server.recipient_rows(server.ns().GetItemFromID(eid))
+    rows = await server.com(f)
+    ok = bool(rows) and all(r["resolved"] and "@" in r["address"] for r in rows) and answer.get("recipients_resolved") is True
+    if ok and expected is not None:
+        ok = sorted(r["address"] for r in rows) == sorted(a.lower() for a in expected)
+    results.append((name + ": recipients resolved in the saved draft", ok, "" if ok else f"saved={rows} answer={answer.get('recipients')}"))
+
+
+async def check_draft_font(name: str, eid: str) -> None:
+    """The saved HTML carries the configured draft font (Outlook rewrites the HTML, so only the first font name is
+    looked for)."""
+    _, html = await draft_state(eid)
+    first = server.DRAFT_FONT_FAMILY.split(",")[0].strip().lower()
+    ok = first in html.lower()
+    results.append((name + f": draft font ({first})", ok, "" if ok else html[:300]))
+
+
 def check(name: str, got: str, expected: str = TEXT) -> None:
     ok = expected in (got or "") and not any(sg in (got or "") for sg in SIGNS)
     detail = "" if ok else (got or "")[:300].replace("\r", " ").replace("\n", " ")
@@ -95,6 +126,8 @@ async def main() -> None:
     r = await server.read_mail(b["id"], format="text")
     check("create_draft (text)", r["body"])
     await check_saved_draft("create_draft (text)", b["id"])
+    await check_saved_recipients("create_draft (text)", b["id"], b, [TEST_RECIPIENT])
+    await check_draft_font("create_draft (text)", b["id"])
 
     # 2. HTML draft
     b = await server.create_draft(subject="ACCENT TEST html draft", body=server.text_to_html(TEXT), to=TEST_RECIPIENT, format="html")
@@ -102,14 +135,68 @@ async def main() -> None:
     r = await server.read_mail(b["id"], format="text")
     check("create_draft (html)", r["body"])
     await check_saved_draft("create_draft (html)", b["id"])
+    await check_draft_font("create_draft (html)", b["id"])
+    # HTML that sets no font at all: the configured one must be added (the body above already carried it)
+    if server.DRAFT_FONT_ON_HTML:
+        b = await server.create_draft(subject="ACCENT TEST html without font", to=TEST_RECIPIENT, format="html",
+                                      body="<html><body><p>" + server.htmlmod.escape(TEXT) + "</p><ul><li>one</li></ul></body></html>")
+        created.append(("html draft without font", b["id"]))
+        await check_draft_font("create_draft (html without a font of its own)", b["id"])
+
+    # 2b. two recipients and a copy: each one stored with its own kind, all resolved
+    b = await server.create_draft(subject="ACCENT TEST recipients", body=TEXT,
+                                  to=f"{TEST_RECIPIENT}; second.{TEST_RECIPIENT}", cc=f"copy.{TEST_RECIPIENT}")
+    created.append(("draft with three recipients", b["id"]))
+    await check_saved_recipients("create_draft (to and cc)", b["id"], b,
+                                 [TEST_RECIPIENT, "second." + TEST_RECIPIENT, "copy." + TEST_RECIPIENT])
+    kinds = sorted(r["type"] for r in b["recipients"])
+    results.append(("create_draft (to and cc): kinds", kinds == ["cc", "to", "to"], str(kinds)))
+
+    # 2c. only bare addresses: a name, a "Name <address>" form and hidden characters are refused, nothing is saved
+    await refused("create_draft (display name refused)",
+                  server.create_draft(subject="ACCENT TEST must not exist", body="x", to="Zzqx Nobody Accent Test 7f3a"))
+    await refused("create_draft ('Name <address>' refused)",
+                  server.create_draft(subject="ACCENT TEST must not exist", body="x", to=f"Trusted Name <{TEST_RECIPIENT}>"))
+    await refused("create_draft (recipient with a line break refused)",
+                  server.create_draft(subject="ACCENT TEST must not exist", body="x", to=TEST_RECIPIENT + "\r\nBcc: x@example.net"))
+    await refused("create_draft (recipient with a direction override refused)",
+                  server.create_draft(subject="ACCENT TEST must not exist", body="x", to="accent\u202e.test@example.com"))
 
     # 3. reply draft to the latest mail in the Inbox
-    mails = await server.list_mail(days=7, limit=1)
+    # The latest REAL mail: delivery reports and automatic notices have no sender address and cannot be replied to
+    # (create_reply_draft refuses both: the first is not a mail, the second has no recipient with an address).
+    mails = await real_mails()
+    reports = [m for m in await server.list_mail(days=7, limit=25) if not m.get("from") and not m.get("date")]
+    if reports:
+        await refused("create_reply_draft (delivery report refused with a clear error)",
+                      server.create_reply_draft(reports[0]["id"], body=TEXT))
     if mails:
         orig = mails[0]
         orig_text = (await server.read_mail(orig["id"], format="text"))["body"]
+        def default_drafts_count():
+            return int(server.ns().GetDefaultFolder(16).Items.Count)  # 16 = olFolderDrafts of the profile's default store
+        before = await server.com(default_drafts_count)
         b = await server.create_reply_draft(orig["id"], body=TEXT)
         created.append(("reply draft", b["id"]))
+        await check_saved_recipients("create_reply_draft", b["id"], b)
+        await check_draft_font("create_reply_draft", b["id"])
+
+        def reply_state():
+            it = server.ns().GetItemFromID(b["id"])
+            store = server.store_from_alias(None)
+            acc = server.account_for_store(store)
+            in_default = server.ns().GetDefaultFolder(16).StoreID == store.StoreID
+            return (it.Parent.StoreID == store.StoreID, acc is None or server.same_account(it, acc),
+                    in_default, int(server.ns().GetDefaultFolder(16).Items.Count))
+        placed, sender_ok, in_default, after = await server.com(reply_state)
+        results.append(("create_reply_draft (in the Drafts of the mailbox of the original)", placed, b["folder"]))
+        results.append(("create_reply_draft (sender = account of that mailbox)", sender_ok, ""))
+        # how this Outlook wrote it: 'direct' = one write, 'saved_then_moved' = the fallback (both are accepted)
+        results.append((f"create_reply_draft (placement reported: {b.get('placement')})",
+                        b.get("placement") in ("direct", "saved_then_moved"), str(b.get("placement"))))
+        # when the mailbox is not the profile's default one, no copy may be left behind in the default Drafts
+        left = after - before - (1 if in_default else 0)
+        results.append(("create_reply_draft (nothing left in the default Drafts)", left == 0, f"before={before} after={after}"))
         r = await server.read_mail(b["id"], format="text")
         check("create_reply_draft (new text)", r["body"])
         # the quoted original must not contain encoding signs (unless the original already had them)
@@ -159,7 +246,7 @@ async def main() -> None:
             results.append(("save_mail (folder not allowed refused)", True, ""))
 
     # 3c. transport headers and save_mail on a real received mail (unread, if there is one)
-    real = await server.list_mail(days=7, limit=1, unread_only=True) or await server.list_mail(days=7, limit=1)
+    real = await real_mails(unread_only=True) or await real_mails()
     if real:
         v = real[0]
         r = await server.read_mail(v["id"], headers=True, max_chars=200)
@@ -284,7 +371,7 @@ async def security_checks() -> None:
     unc = r"\\192.0.2.1\share\x"
     results.append(("UNC path refused without touching the network (lexical check)",
                     not server.lexically_inside(unc, server.SAVE_FOLDERS), unc))
-    mails = await server.list_mail(days=7, limit=1)
+    mails = await real_mails()
     if mails:
         await refused("save_mail (UNC path refused)", server.save_mail(mails[0]["id"], unc))
         await refused("save_attachments (alternate data stream refused)",
@@ -435,7 +522,10 @@ def cleanup() -> None:
             try:
                 it = ns.GetItemFromID(eid)
                 subj = getattr(it, "Subject", "") or getattr(it, "FullName", "")
-                if "ACCENT TEST" in str(subj) or "Accent Test" in str(subj):
+                # The reply draft keeps the subject of a real mail: it is recognised by the test text in its body,
+                # so that no reply to a real person is ever left in Drafts by this test.
+                is_test_reply = desc == "reply draft" and TEXT[:20] in str(getattr(it, "Body", "") or "")
+                if "ACCENT TEST" in str(subj) or "Accent Test" in str(subj) or is_test_reply:
                     it.Delete()  # goes to the trash, recoverable
                     n += 1
             except Exception as ex:  # noqa: BLE001

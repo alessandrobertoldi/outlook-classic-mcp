@@ -5,7 +5,9 @@
 # WHAT: the Windows COM modules (pythoncom, pywintypes, win32com) are replaced by stubs and server.py is imported with a
 # temporary config.json, so the pure parts of the server are tested for real: path allow-list (traversal, UNC, device
 # paths, alternate data streams, reserved names), file-name cleaning (direction marks, trailing dots, device names),
-# atomic file-name reservation, HTML reference filter for drafts, dangerous-attachment neutralisation, date parsing and
+# atomic file-name reservation, HTML reference filter for drafts, draft recipients (bare addresses only, comparison with
+# what was asked), the reply draft against a fake profile (where it is written, how often, to whom, what is left behind
+# on failure), draft font (configuration checks, author's styles kept), dangerous-attachment neutralisation, date parsing and
 # DASL formatting, the COM worker (timeouts, cancellation, busy guard), the alert rate limit, the mailbox allow-list
 # and the tool inventory (count, annotations, phases). test_accents.py remains the end-to-end test on a real Outlook.
 
@@ -153,6 +155,15 @@ class FileNames(unittest.TestCase):
 
 
 class HtmlDrafts(unittest.TestCase):
+    def test_hidden_references_refused(self):
+        # forms a renderer decodes or tolerates before following them
+        for bad in ('<img src="&#92;&#92;host\\share\\x.png">', '<img src="fi&#108;e://host/x">',
+                    "<p style=\"background:url(' \\\\host\\x')\">", "<img src=`\\\\host\\x`>",
+                    '<a href="&#106;avascript:alert(1)">x</a>'):
+            with self.assertRaises(ValueError, msg=bad):
+                server.check_html_refs(bad)
+        server.check_html_refs('<a href="https://example.org/a?b=1&amp;c=2">x</a><img src="cid:img1">')
+
     def test_bad_references_refused(self):
         for h in ('<img src="\\\\evil\\x.png">', "<img src='//evil/x'>", '<a href="file:///C:/x">',
                   '<div style="background:url(\\\\evil\\a)">', '<img src="  \\\\evil\\x">', '<IMG SRC = "C:\\x\\y.png">',
@@ -168,6 +179,437 @@ class HtmlDrafts(unittest.TestCase):
     def test_text_to_html_escapes(self):
         self.assertIn("&lt;b&gt;", server.text_to_html("<b>\n"))
         self.assertIn("<br>", server.text_to_html("a\nb"))
+
+
+class _FakeAccount:
+    def __init__(self, smtp):
+        self.SmtpAddress = smtp
+
+
+class _FakeEntry:
+    Type = "SMTP"
+
+
+class _FakeRecipient:
+    """A recipient as the Outlook object model shows it. Like the real ResolveAll, a bare SMTP address always
+    resolves; a display name resolves only when the address book knows it (KNOWN), to whatever address the address
+    book holds, which is the confused-deputy case the server must not rely on; GROUPS resolve without any address."""
+    KNOWN = {"mario rossi": "mario.rossi@example.org"}
+    GROUPS = {"all staff"}
+
+    def __init__(self, name, resolved=False, address="", kind=1):
+        self.Name, self.Type, self.Resolved, self.Address = name, kind, resolved, address
+        self.AddressEntry = _FakeEntry()
+
+    def Resolve(self):
+        if self.Resolved:
+            return True          # like Outlook: an entry that is already resolved is left as it is
+        if server.looks_like_smtp(self.Name):
+            self.Resolved, self.Address = True, self.Name
+        elif self.Name.lower() in self.KNOWN:
+            self.Resolved, self.Address = True, self.KNOWN[self.Name.lower()]
+        elif self.Name.lower() in self.GROUPS:
+            self.Resolved, self.Address = True, ""
+        return self.Resolved
+
+    def clone(self):
+        return _FakeRecipient(self.Name, self.Resolved, self.Address, self.Type)
+
+
+class _FakeRecipients:
+    def __init__(self, items=()):
+        self._items = list(items)
+
+    @property
+    def Count(self):
+        return len(self._items)
+
+    def Item(self, i):
+        return self._items[i - 1]
+
+    def Add(self, name):
+        r = _FakeRecipient(name)
+        self._items.append(r)
+        return r
+
+    def Remove(self, i):
+        del self._items[i - 1]
+
+    def ResolveAll(self):
+        return all([r.Resolve() for r in self._items])
+
+
+class _FakeStore:
+    def __init__(self, sid):
+        self.StoreID = sid
+
+
+class _FakeItems:
+    def __init__(self, folder):
+        self._folder = folder
+
+    @property
+    def Count(self):
+        return len(self._folder.items)
+
+
+class _FakeFolder:
+    def __init__(self, store):
+        self.StoreID, self.items, self.FolderPath = store.StoreID, [], "\\\\" + store.StoreID + "\\Drafts"
+        self.Items = _FakeItems(self)
+
+
+class _FakeMail:
+    """A draft. 'world' holds the default Drafts folder (where Outlook saves a new reply) and the knobs of the
+    scenario: what the move of an unsaved item does, and what the moved copy looks like."""
+    def __init__(self, recipients=(), world=None):
+        self.Recipients = _FakeRecipients(recipients)
+        self.SendUsingAccount = None
+        self.HTMLBody, self.InternetCodepage, self.Subject, self.To, self.CC = "<html><body>quoted</body></html>", 0, "RE: x", "", ""
+        self.EntryID, self.Parent, self.world = "", None, world
+        self.saves, self.deleted, self.closed = 0, False, False
+
+    def Save(self):
+        self.saves += 1
+        if not self.EntryID:
+            self.EntryID = "id-%d" % id(self)
+            self.Parent = self.world.default_drafts
+            self.Parent.items.append(self)
+
+    def Delete(self):
+        self.deleted = True
+        if self.Parent is not None and self in self.Parent.items:
+            self.Parent.items.remove(self)
+
+    def Close(self, _mode):
+        self.closed = True
+
+    def Move(self, folder):
+        w = self.world
+        unsaved = not self.EntryID
+        if unsaved and w.unsaved_move == "raise_clean":
+            raise RuntimeError("move of an unsaved item refused")
+        if unsaved and w.unsaved_move == "raise_after_write":
+            folder.items.append(_FakeMail(world=w))
+            raise RuntimeError("failed half-way")
+        if not unsaved and w.saved_move == "none":
+            return None
+        copy = _FakeMail([r.clone() for r in self.Recipients._items], world=w)
+        copy.EntryID, copy.Parent, copy.SendUsingAccount = "moved-%d" % id(copy), folder, None if w.lose_account else self.SendUsingAccount
+        w.mutate(copy)
+        folder.items.append(copy)
+        if self.Parent is not None and self in self.Parent.items:
+            self.Parent.items.remove(self)
+        w.moved = copy
+        return copy
+
+
+class _FakeWorld:
+    """One profile: a default store (where Reply() saves) and the store of the mail being answered."""
+    def __init__(self, same_store=False):
+        self.default_store = _FakeStore("DEFAULT")
+        self.mail_store = self.default_store if same_store else _FakeStore("MAILBOX")
+        self.default_drafts = _FakeFolder(self.default_store)
+        self.target_drafts = self.default_drafts if same_store else _FakeFolder(self.mail_store)
+        self.unsaved_move, self.saved_move, self.lose_account, self.moved = "ok", "ok", False, None
+        self.mutate = lambda copy: None
+        self.account = _FakeAccount("me@example.com")
+        self.audit = []
+
+    def reply_to(self, recipients):
+        world = self
+
+        class Original:
+            def Reply(self_inner):
+                world.reply = _FakeMail(recipients, world=world)
+                return world.reply
+            ReplyAll = Reply
+        return Original()
+
+    def GetDefaultFolder(self, _n):
+        return self.default_drafts
+
+
+class DraftRecipients(unittest.TestCase):
+    def test_only_bare_addresses(self):
+        self.assertEqual(server.split_recipients(" A@Example.org ; b@example.org;;a@example.org; "), ["a@example.org", "b@example.org"])
+        self.assertEqual(server.split_recipients(None), [])
+        for bad in ("Mario Rossi", "Mario Rossi <attacker@example.net>", "ceo@example.org <attacker@example.net>",
+                    "'a@example.org'", "a@example", "a@b@example.org", "a@example.org,b@example.org",
+                    "a@example.org\r\nBcc: x@example.net", "a@example.org\x00", "a\tb@example.org",
+                    "a\u202eb@example.org", "a\u200bb@example.org", "a@example.org\u2028", "a\u00a0b@example.org",
+                    "a@exam\u0085ple.org"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                server.split_recipients(bad)
+
+    def test_looks_like_smtp(self):
+        for good in ("a@example.org", "first.last+tag@sub.example.co.uk"):
+            self.assertTrue(server.looks_like_smtp(good), good)
+        for bad in ("", " a@example.org", "a@example", "'a@example.org'", "a b@example.org", "a@b@example.org",
+                    "Mario <a@example.org>", "a@example.org;b@example.org", "a@example.org,b@example.org"):
+            self.assertFalse(server.looks_like_smtp(bad), bad)
+
+    def test_set_resolve_and_compare(self):
+        m = _FakeMail([_FakeRecipient("stale@example.org", True, "stale@example.org")])
+        wanted = [("to", "a@example.org"), ("cc", "c@example.org")]
+        server.set_recipients(m, wanted)
+        rows = server.resolve_recipients(m)
+        self.assertEqual(server.recipient_key(rows), [("cc", "c@example.org"), ("to", "a@example.org")])
+        self.assertEqual(server.recipients_problem(rows, wanted), "")
+        # one more, one less, one different, or the wrong kind: all refused
+        for other in ([("to", "a@example.org")], wanted + [("to", "x@example.org")],
+                      [("to", "a@example.org"), ("cc", "other@example.org")], [("cc", "a@example.org"), ("to", "c@example.org")]):
+            self.assertTrue(server.recipients_problem(rows, other), other)
+
+    def test_problem_cases(self):
+        unresolved = [{"name": "Nobody", "type": "to", "resolved": False, "address": ""}]
+        group = [{"name": "All Staff", "type": "to", "resolved": True, "address": ""}]
+        self.assertIn("could not resolve", server.recipients_problem(unresolved))
+        self.assertIn("distribution list", server.recipients_problem(group))
+        self.assertEqual(server.recipients_problem([]), "")                      # a draft without recipients is allowed
+        self.assertTrue(server.recipients_problem([], [("to", "a@example.org")]))  # but not when one was asked for
+
+    def test_too_many(self):
+        m = _FakeMail([_FakeRecipient("keep@example.org", True, "keep@example.org")])
+        with self.assertRaises(ValueError):
+            server.set_recipients(m, [("to", f"u{i}@example.org") for i in range(server.MAX_RECIPIENTS + 1)])
+        self.assertEqual(m.Recipients.Count, 1)   # refused before touching the item
+
+    def test_same_account(self):
+        m = _FakeMail()
+        acc = _FakeAccount("Me@Example.com")
+        self.assertFalse(server.same_account(m, acc))
+        m.SendUsingAccount = _FakeAccount("me@example.com")
+        self.assertTrue(server.same_account(m, acc))
+        m.SendUsingAccount = _FakeAccount("other@example.com")
+        self.assertFalse(server.same_account(m, acc))
+
+    def test_discard(self):
+        w = _FakeWorld()
+        unsaved, saved = _FakeMail(world=w), _FakeMail(world=w)
+        saved.Save()
+        self.assertTrue(server._discard(unsaved) and unsaved.closed and not unsaved.deleted)
+        self.assertTrue(server._discard(saved) and saved.deleted and saved not in w.default_drafts.items)
+        self.assertFalse(server._discard(None))
+        stuck = _FakeMail(world=w)
+        stuck.Save()
+        stuck.Delete = lambda: (_ for _ in ()).throw(RuntimeError("locked"))
+        self.assertFalse(server._discard(stuck))   # the caller must say that it is still there
+
+
+class ReplyDraft(unittest.TestCase):
+    """_build_reply against a fake profile: where the draft is written, how often, to whom, and what is left behind
+    when something goes wrong."""
+    SENDER = "sender@example.net"
+
+    def setUp(self):
+        self._saved = {n: getattr(server, n) for n in ("drafts", "ns", "account_for_store", "audit")}
+
+    def tearDown(self):
+        for n, v in self._saved.items():
+            setattr(server, n, v)
+
+    def build(self, w, recipients=None, reply_all=False):
+        server.drafts = lambda store: w.target_drafts if store is w.mail_store else w.default_drafts
+        server.ns = lambda: w
+        server.account_for_store = lambda store: w.account
+        server.audit = lambda tool, **f: w.audit.append((tool, f))
+        if recipients is None:
+            recipients = [_FakeRecipient("Sender Name", True, self.SENDER)]
+        return server._build_reply(w.reply_to(recipients), w.mail_store, "text", reply_all, "work", "orig-id")
+
+    def everywhere(self, w):
+        return w.default_drafts.items + (w.target_drafts.items if w.target_drafts is not w.default_drafts else [])
+
+    def test_written_once_in_the_mailbox_of_the_original(self):
+        w = _FakeWorld()
+        r, rows, placement = self.build(w)
+        self.assertEqual((placement, r.Parent, r.saves, w.reply.saves), ("direct", w.target_drafts, 0, 0))
+        self.assertEqual(server.recipient_key(rows), [("to", self.SENDER)])
+        self.assertEqual((w.default_drafts.items, w.target_drafts.items), ([], [r]))
+        self.assertTrue(server.same_account(r, w.account))
+
+    def test_default_mailbox_is_just_saved(self):
+        w = _FakeWorld(same_store=True)
+        r, rows, placement = self.build(w)
+        self.assertEqual((placement, r.saves, self.everywhere(w)), ("direct", 1, [r]))
+
+    def test_recipient_lost_by_the_move_is_restored_from_the_recorded_address(self):
+        # The sender chose a display name that looks like someone else's address. The move loses the resolution and
+        # the address: the recipient must come back as the REAL sender, never as the name.
+        w = _FakeWorld()
+
+        def lose(copy):
+            copy.Recipients._items[0] = _FakeRecipient("'ceo@victim.example'")
+        w.mutate = lose
+        r, rows, _ = self.build(w, [_FakeRecipient("'ceo@victim.example'", True, self.SENDER)])
+        self.assertEqual(server.recipient_key(rows), [("to", self.SENDER)])
+        self.assertNotIn("ceo@victim.example", [x["address"] for x in rows])
+        self.assertEqual(r.saves, 1)   # written a second time only because it had to be put right
+
+    def test_display_name_known_to_the_address_book_is_not_followed(self):
+        # After the move the recipient is unresolved and only its name is left; the address book knows that name as a
+        # different person. The reply must still go to the sender.
+        w = _FakeWorld()
+
+        def lose(copy):
+            copy.Recipients._items[0] = _FakeRecipient("Mario Rossi")
+        w.mutate = lose
+        r, rows, _ = self.build(w, [_FakeRecipient("Mario Rossi", True, self.SENDER)])
+        self.assertEqual([x["address"] for x in rows], [self.SENDER])
+
+    def test_recipient_dropped_or_added_by_the_move(self):
+        for change in (lambda c: c.Recipients._items.clear(),
+                       lambda c: c.Recipients._items.append(_FakeRecipient("x@example.org", True, "x@example.org"))):
+            w = _FakeWorld()
+            w.mutate = change
+            r, rows, _ = self.build(w)
+            self.assertEqual(server.recipient_key(rows), [("to", self.SENDER)])
+
+    def test_reply_all_keeps_kinds(self):
+        w = _FakeWorld()
+        r, rows, _ = self.build(w, [_FakeRecipient("S", True, self.SENDER),
+                                    _FakeRecipient("C", True, "copy@example.net", kind=2)], reply_all=True)
+        self.assertEqual(server.recipient_key(rows), [("cc", "copy@example.net"), ("to", self.SENDER)])
+
+    def test_sender_account_restored_after_the_move(self):
+        w = _FakeWorld()
+        w.lose_account = True
+        r, _, _ = self.build(w)
+        self.assertTrue(server.same_account(r, w.account))
+        self.assertEqual(r.saves, 1)
+
+    def test_unresolved_reply_recipient_is_taken_from_its_address_never_resolved_by_name(self):
+        # Outlook hands over the reply with an unresolved entry: name known to the address book as someone else,
+        # address of the real sender. A ResolveAll by name would send the reply to the wrong person.
+        w = _FakeWorld()
+        r, rows, _ = self.build(w, [_FakeRecipient("Mario Rossi", False, self.SENDER)])
+        self.assertEqual([x["address"] for x in rows], [self.SENDER])
+
+    def test_refused_before_saving(self):
+        group = _FakeRecipient("All Staff", True, "")
+        for recipients, word in (([], "no recipient"), ([_FakeRecipient("Mario Rossi")], "without a single e-mail address"),
+                                 ([group], "without a single e-mail address")):
+            w = _FakeWorld()
+            with self.assertRaises(ValueError) as cm:
+                self.build(w, recipients)
+            self.assertIn(word, str(cm.exception))
+            self.assertEqual((self.everywhere(w), w.reply.saves, w.reply.closed), ([], 0, True))
+            self.assertEqual(w.audit[-1][1]["status"], "discarded")
+
+    def test_fallback_when_an_unsaved_item_cannot_be_moved(self):
+        w = _FakeWorld()
+        w.unsaved_move = "raise_clean"
+        r, rows, placement = self.build(w)
+        self.assertEqual((placement, w.default_drafts.items, w.target_drafts.items), ("saved_then_moved", [], [r]))
+        self.assertEqual(server.recipient_key(rows), [("to", self.SENDER)])
+
+    def test_no_second_copy_when_the_move_failed_half_way(self):
+        w = _FakeWorld()
+        w.unsaved_move = "raise_after_write"
+        with self.assertRaises(ValueError) as cm:
+            self.build(w)
+        self.assertIn("copy may have been left", str(cm.exception))
+        self.assertEqual((len(w.target_drafts.items), w.default_drafts.items, w.reply.saves), (1, [], 0))
+
+    def test_fallback_move_gives_nothing_back(self):
+        w = _FakeWorld()
+        w.unsaved_move, w.saved_move = "raise_clean", "none"
+        with self.assertRaises(ValueError) as cm:
+            self.build(w)
+        self.assertIn("was discarded", str(cm.exception))
+        self.assertEqual((self.everywhere(w), w.reply.deleted), ([], True))   # the copy in the default Drafts is gone
+
+    def test_discarded_when_the_recipients_cannot_be_put_right(self):
+        w = _FakeWorld()
+
+        def broken(copy):
+            copy.Recipients._items.clear()
+            copy.Recipients.ResolveAll = lambda: False
+            copy.Recipients.Add = lambda name: _FakeRecipient(name)   # accepted, never stored
+        w.mutate = broken
+        with self.assertRaises(ValueError) as cm:
+            self.build(w)
+        self.assertIn("do not match", str(cm.exception))
+        self.assertEqual((self.everywhere(w), w.moved.deleted), ([], True))
+
+    def test_error_says_when_the_draft_could_not_be_removed(self):
+        w = _FakeWorld()
+
+        def stuck(copy):
+            copy.Recipients._items.clear()
+            copy.Recipients.Add = lambda name: _FakeRecipient(name)
+            copy.Delete = lambda: (_ for _ in ()).throw(RuntimeError("locked"))
+        w.mutate = stuck
+        with self.assertRaises(ValueError) as cm:
+            self.build(w)
+        self.assertIn("could NOT be removed", str(cm.exception))
+        self.assertFalse(w.audit[-1][1]["removed"])
+
+
+class DraftFont(unittest.TestCase):
+    def test_config(self):
+        self.assertEqual(server.parse_draft_font(None), ("Aptos,Arial,Helvetica,sans-serif", 12.0, True))
+        self.assertEqual(server.parse_draft_font({"_note": "x", "family": "Aptos, Times New Roman, sans-serif", "size_pt": 11, "apply_to_html": False}),
+                         ("Aptos,Times New Roman,sans-serif", 11.0, False))
+        for bad in ("Aptos", {"family": ""}, {"family": None}, {"family": True}, {"family": ["Aptos"]},
+                    {"family": "Aptos;color:red"}, {"family": 'x" onmouseover="y'}, {"family": "a,b,c,d,e,f,g,h,i"},
+                    {"family": "url(//host/x)"}, {"size_pt": 200}, {"size_pt": "12"}, {"size_pt": "1e1"},
+                    {"size_pt": True}, {"size_pt": float("nan")}, {"size_pt": float("inf")},
+                    {"apply_to_html": "false"}, {"apply_to_html": 0}, {"famly": "Aptos"}):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                server.parse_draft_font(bad)
+
+    def test_force_utf8_really_sets_the_code_page(self):
+        # force_utf8 swallows errors on purpose (some items refuse the property): so a missing constant would pass
+        # unnoticed and accented letters would silently come out corrupted. Checked here on a plain object.
+        item = types.SimpleNamespace(InternetCodepage=1252)
+        server.force_utf8(item)
+        self.assertEqual((item.InternetCodepage, server.UTF8_CPID), (65001, 65001))
+
+    def test_text_draft_carries_the_font(self):
+        self.assertIn(f'style="{server.draft_font_css()}"', server.text_to_html("a\nb"))
+
+    def test_apply_keeps_the_author_choices(self):
+        css = server.draft_font_css()
+        family = css.split(";")[0]
+        out = server.apply_draft_font('<html><body><p>a</p><p style="color:red">b</p><h2>t</h2>'
+                                      "<p style='font-size:9pt;quotes:\"x\"'>s</p><p style=\"FONT:10pt Arial\">k</p>"
+                                      "<pre>code</pre><p style=color:red>u</p></body></html>")
+        self.assertIn(f'<body style="{css}">', out)
+        self.assertIn(f'<p style="{css}">a</p>', out)
+        self.assertIn(f'<p style="{css};color:red">b</p>', out)
+        self.assertIn(f'<h2 style="{family}">t</h2>', out)                    # headings keep their size
+        self.assertIn(f"<p style='{family};font-size:9pt;quotes:\"x\"'>s</p>", out)   # author's size and quoting kept
+        self.assertIn('<p style="FONT:10pt Arial">k</p>', out)                # author's font shorthand untouched
+        self.assertIn("<pre>code</pre>", out)                                 # monospace blocks left alone
+        self.assertIn(f'<p style="{css};color:red">u</p>', out)               # unquoted style merged, not duplicated
+        self.assertEqual(server.apply_draft_font("plain <b>text</b>"), f'<div style="{css}">plain <b>text</b></div>')
+
+    def test_apply_does_not_break_legal_html(self):
+        css = server.draft_font_css()
+        for src, expected in (
+            ('<body><p title="a>b">x</p></body>', f'<p title="a>b" style="{css}">x</p>'),            # ">" in a value
+            ('<body><p data-style="k">x</p></body>', f'<p data-style="k" style="{css}">x</p>'),      # not a style attribute
+            ("<body><p title=\"style='x'\">x</p></body>", f"<p title=\"style='x'\" style=\"{css}\">x</p>"),
+            ("<body><p href=http://x/>y</p></body>", f'<p href=http://x/ style="{css}">y</p>'),        # URL slash kept
+            ("<body><p />z</body>", f'<p style="{css}" />z'),                                         # self-closing kept
+            ("<body><!-- <p>c</p> --><p>r</p></body>", "<!-- <p>c</p> -->"),                          # comments untouched
+            ('<body><p style="background:url(font-family.png)">a</p></body>',
+             f'<p style="{css};background:url(font-family.png)">a</p>'),                             # not fooled by a file name
+        ):
+            self.assertIn(expected, server.apply_draft_font(src), src)
+        # a document with its own style sheet is the author's design: left exactly as written
+        own = "<html><head><style>p{font-family:Georgia}</style></head><body><p>a</p></body></html>"
+        self.assertEqual(server.apply_draft_font(own), own)
+        self.assertNotIn("<div", server.apply_draft_font("<html><p>a</p></html>"))   # a document is never wrapped
+        self.assertTrue(server.apply_draft_font("<bodyx><p>a</p>").startswith("<div"))  # <bodyx> is not <body>
+
+    def test_apply_is_fast_on_hostile_input(self):
+        start = time.monotonic()
+        for evil in ("<p " + 'a="' * 50000, "<p" + " x" * 100000, "<p style=" + "'" * 100000, "<!--" * 50000):
+            server.apply_draft_font(evil)
+        self.assertLess(time.monotonic() - start, 2.0)
 
 
 class Dates(unittest.TestCase):

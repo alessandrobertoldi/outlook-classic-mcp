@@ -56,6 +56,7 @@ import re
 import sys
 import threading
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -70,7 +71,7 @@ from mcp.types import ToolAnnotations
 # Configuration
 # ----------------------------------------------------------------------------
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 # The configuration lives in config.json, next to this file (or in the file named by the environment variable
 # OUTLOOK_CLASSIC_MCP_CONFIG, used by the unit tests). Without it the server stops with a clear message:
@@ -158,7 +159,56 @@ if not SAVE_FOLDERS:
 # required, and it should not be the folder where save_mail archives messages (an injected mail could otherwise have
 # archived .msg files of private threads attached to a draft for a stranger).
 ATTACH_FOLDERS = [Path(p) for p in (CONFIG.get("attach_folders") or [])]
+
 NEVER_ATTACH = {".msg", ".sha256"}  # archived mail and fingerprints are never attachable
+
+
+# Font of the drafts. Outlook writes a mail composed by hand with the user's default font, but HTML written through
+# COM has no font at all and is shown in the HTML fallback (Times New Roman): a draft would look different from every
+# other mail of the user. So the text this server writes carries an explicit font, the same for every draft.
+# "draft_font" in config.json: {"family": "Aptos, Arial, Helvetica, sans-serif", "size_pt": 12, "apply_to_html": true}.
+# The values end up inside a style attribute, so they are validated here and never taken from a tool argument:
+# font names are plain words (letters, digits, hyphens, spaces), the size is a number between 6 and 36 points.
+_RE_FONT_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9-]*(?: [A-Za-z][A-Za-z0-9-]*)*$")
+DEFAULT_DRAFT_FONT = ("Aptos,Arial,Helvetica,sans-serif", 12.0)
+
+
+def parse_draft_font(cfg) -> tuple[str, float, bool]:
+    """config.json "draft_font" -> (font-family list, size in points, apply to HTML drafts too). Anything that is not
+    a plain list of font names and a sane size is refused at start-up, with a message that says what to fix: the
+    types are checked too (a number where a text is expected, the text "false" for a switch, a misspelt key)."""
+    if cfg is None:
+        return DEFAULT_DRAFT_FONT[0], DEFAULT_DRAFT_FONT[1], True
+    if not isinstance(cfg, dict):
+        raise ValueError('config.json: "draft_font" must be an object like {"family": "Aptos, Arial, sans-serif", "size_pt": 12}.')
+    unknown = sorted(k for k in cfg if not str(k).startswith("_") and k not in ("family", "size_pt", "apply_to_html"))
+    if unknown:
+        raise ValueError('config.json: unknown key in "draft_font": ' + ", ".join(map(str, unknown))
+                         + ' (allowed: "family", "size_pt", "apply_to_html").')
+    family = cfg.get("family", DEFAULT_DRAFT_FONT[0])
+    names = [n.strip() for n in family.split(",") if n.strip()] if isinstance(family, str) else []
+    if not names or len(names) > 8 or not all(_RE_FONT_NAME.match(n) and len(n) <= 40 for n in names):
+        raise ValueError('config.json: "draft_font.family" must be a text with 1 to 8 font names separated by commas, '
+                         "made of letters, digits, hyphens and spaces only (no quotes).")
+    size = cfg.get("size_pt", DEFAULT_DRAFT_FONT[1])
+    if isinstance(size, bool) or not isinstance(size, (int, float)) or not 6 <= size <= 36:
+        raise ValueError('config.json: "draft_font.size_pt" must be a number between 6 and 36.')
+    on_html = cfg.get("apply_to_html", True)
+    if not isinstance(on_html, bool):
+        raise ValueError('config.json: "draft_font.apply_to_html" must be true or false (without quotes).')
+    return ",".join(names), float(size), on_html
+
+
+try:
+    DRAFT_FONT_FAMILY, DRAFT_FONT_SIZE, DRAFT_FONT_ON_HTML = parse_draft_font(CONFIG.get("draft_font"))
+except ValueError as _e:
+    sys.stderr.write(f"outlook-classic-mcp: {_e}\n")
+    sys.exit(1)
+
+
+def draft_font_css() -> str:
+    """The inline CSS of the draft font, e.g. 'font-family:Aptos,Arial,sans-serif;font-size:12pt'."""
+    return f"font-family:{DRAFT_FONT_FAMILY};font-size:{DRAFT_FONT_SIZE:g}pt"
 # Maximum alerts per hour (send_alert): a guard against loops and against an injected mail flooding the user. The
 # timestamps are kept in a file (LOGDIR/alerts.json), so the limit survives a restart of Claude desktop.
 try:
@@ -751,24 +801,128 @@ def sha256_fingerprint(file: Path, **context: Any) -> dict[str, str]:
 def text_to_html(text: str) -> str:
     """Plain text -> minimal HTML (special characters escaped, newlines as <br>). Every draft goes through HTML, see
     create_draft for the reason."""
-    return "<div style=\"font-family:Calibri,sans-serif;font-size:11pt\">" + htmlmod.escape(text).replace("\n", "<br>") + "</div>"
+    return f"<div style=\"{draft_font_css()}\">" + htmlmod.escape(text).replace("\n", "<br>") + "</div>"
+
+
+# Block elements that get the draft font when the author of the HTML did not choose one. Outlook renders mail with
+# the Word engine, which does not reliably inherit the font from <body> or from a wrapping <div>: the style has to sit
+# on each block. Headings keep their own size (only the family is added); <pre> is left alone (its monospace font is
+# the point of it).
+# The tag pattern is quote-aware: a ">" inside a quoted attribute value does not end the tag.
+_RE_BLOCK_OPEN = re.compile(r"""<(body|p|div|ul|ol|li|td|th|blockquote|h[1-6])(?![\w:-])((?:[^<>"']|"[^"]*"|'[^']*')*)>""", re.I)
+# A real style attribute: not the tail of data-style, not the word inside another attribute's value (those are
+# skipped because quoted values are consumed whole by _RE_ATTR).
+_RE_ATTR = re.compile(r"""([^\s"'=<>/]+)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]+))?""")
+# Parts of a document that are not markup to restyle: comments, scripts, style sheets, raw-text elements. They are
+# found with a linear scan (an unterminated one runs to the end of the text): a lazy regular expression here would take
+# quadratic time on a hostile body made of thousands of unterminated openers.
+_RE_RAW_OPEN = re.compile(r"<!--|<(script|style|textarea|title|xmp)(?![\w:-])", re.I)
+
+
+def _skipped_spans(src: str) -> list[tuple[int, int]]:
+    """(start, end) of the parts apply_draft_font must copy untouched, in order and not overlapping."""
+    spans, pos, low = [], 0, None
+    while True:
+        m = _RE_RAW_OPEN.search(src, pos)
+        if m is None:
+            return spans
+        if m.group(1) is None:
+            end = src.find("-->", m.end())
+            end = len(src) if end < 0 else end + 3
+        else:
+            low = src.lower() if low is None else low
+            end = low.find("</" + m.group(1).lower(), m.end())
+            end = len(src) if end < 0 else end
+        spans.append((m.start(), end))
+        pos = max(end, m.end())
+
+
+_RE_HAS_STYLE_SHEET = re.compile(r"<style\b|<link\b[^>]*stylesheet", re.I)
+_RE_HAS_DOC = re.compile(r"<(?:html|body)(?![\w:-])", re.I)
+
+
+def _css_properties(style: str) -> set[str]:
+    """The property names of an inline style ('color:red;font-size:9pt' -> {'color', 'font-size'})."""
+    return {d.split(":", 1)[0].strip().lower() for d in style.split(";") if ":" in d}
+
+
+def apply_draft_font(html: str) -> str:
+    """Adds the draft font to the block elements of an HTML body that do not set one. What the author wrote wins: an
+    element with its own font, font-family or font-size keeps it, and a document that brings its own style sheet
+    (<style> or a linked one) is not touched at all. A fragment without <html> or <body> is wrapped in a styled <div>.
+    Only the validated configuration text is ever inserted, never anything taken from the document."""
+    src = html or ""
+    if _RE_HAS_STYLE_SHEET.search(src):
+        return src
+    family = f"font-family:{DRAFT_FONT_FAMILY}"
+    size = f"font-size:{DRAFT_FONT_SIZE:g}pt"
+
+    def fix(m: re.Match) -> str:
+        tag, attrs = m.group(1), m.group(2)
+        heading = tag.lower().startswith("h")
+        found = None
+        for am in _RE_ATTR.finditer(attrs):
+            if am.group(1).lower() == "style":
+                found = am
+                break  # the first style attribute is the one a parser keeps
+        value = found.group(2) if found is not None and found.group(2) is not None else ""
+        quote = value[0] if value[:1] in ("\"", "'") else ""
+        current = value[1:-1] if quote else value
+        props = _css_properties(current)
+        add = []
+        if "font-family" not in props and "font" not in props:
+            add.append(family)
+        if not heading and "font-size" not in props and "font" not in props:
+            add.append(size)
+        if not add:
+            return m.group(0)
+        merged = ";".join(add) + (";" + current.strip().lstrip(";") if current.strip() else "")
+        if found is not None:
+            # keep the author's delimiter (the value may hold the other one); an unquoted value gets quotes, and the
+            # one that cannot clash with what it contains
+            q = quote or ("'" if '"' in merged else '"')
+            attrs = attrs[:found.start()] + f"style={q}{merged}{q}" + attrs[found.end():]
+        else:
+            # before a self-closing slash, if there is one (only when it stands alone: "<p/>" or "<p />", never the
+            # last character of an unquoted URL)
+            tail = re.search(r"(?:^|\s)/\s*$", attrs)
+            head, slash = (attrs[:tail.start()], " /") if tail else (attrs.rstrip(), "")
+            attrs = f'{head} style="{merged}"{slash}'
+        return f"<{tag}{attrs}>"
+
+    out, pos = [], 0
+    for start, end in _skipped_spans(src):            # restyle only what lies between the skipped parts
+        out.append(_RE_BLOCK_OPEN.sub(fix, src[pos:start]))
+        out.append(src[start:end])
+        pos = end
+    out.append(_RE_BLOCK_OPEN.sub(fix, src[pos:]))
+    res = "".join(out)
+    if not _RE_HAS_DOC.search(src):
+        res = f"<div style=\"{family};{size}\">{res}</div>"
+    return res
 
 
 UTF8_CPID = 65001  # UTF-8 code page for MailItem.InternetCodepage
 # References Outlook (Word) would fetch as soon as the draft is opened: a UNC or file: path makes Windows send the
 # user's NTLM hash to that host. Any src/href/background/url() pointing there is refused in HTML drafts.
-_RE_HTML_REF = re.compile(r"""(?:src|href|background|poster|action|data|codebase|cite|longdesc)\s*=\s*["']?\s*([^"'\s>]+)|url\(\s*["']?([^"')\s]+)""", re.I)
+_RE_HTML_REF = re.compile(r"""(?:src|href|background|poster|action|data|codebase|cite|longdesc)\s*=\s*["'`]?\s*([^"'`\s>]+)|url\(\s*["'`]?\s*([^"'`)\s]+)""", re.I)
 _RE_BAD_REF = re.compile(r"^(?:[\\/]{2}|file:|\\\\\?|[a-z]:[\\/]|mhtml:|res:|javascript:|vbscript:)", re.I)
 
 
 def check_html_refs(html: str) -> None:
-    """Refuses HTML that references a network, local or script URL (see _RE_HTML_REF)."""
-    for m in _RE_HTML_REF.finditer(html or ""):
-        ref = (m.group(1) or m.group(2) or "").strip()
-        ref = re.sub(r"[\x00-\x20]", "", ref)  # control characters and spaces used to hide a scheme
-        if _RE_BAD_REF.match(ref):
-            raise ValueError(f"HTML refused: it references '{ref[:60]}' (network, local or script URL). Use web URLs "
-                             "(https://) or plain text.")
+    """Refuses HTML that references a network, local or script URL (see _RE_HTML_REF). The text is checked twice, as
+    written and with HTML entities decoded: a renderer decodes '&#92;&#92;host' and 'fi&#108;e:' before following
+    them, so a filter that only reads the raw text would let them through."""
+    raw = html or ""
+    for text in dict.fromkeys((raw, htmlmod.unescape(raw))):
+        for m in _RE_HTML_REF.finditer(text):
+            ref = (m.group(1) or m.group(2) or "").strip()
+            ref = re.sub(r"[\x00-\x20]", "", ref)  # control characters and spaces used to hide a scheme
+            if _RE_BAD_REF.match(ref):
+                raise ValueError(f"HTML refused: it references '{ref[:60]}' (network, local or script URL). Use web URLs "
+                                 "(https://) or plain text.")
+
+
 _RE_META_CHARSET = re.compile(r"<meta[^>]*charset[^>]*>", re.I)
 _RE_BODY_OPEN = re.compile(r"<body[^>]*>", re.I)
 
@@ -844,11 +998,14 @@ TRASH_NAMES = {"deleted items", "deleted messages", "trash", "bin",
                "borttaget", "papperskorgen", "slettet post", "papirkurv", "slettede elementer", "poistetut"}
 
 
-def check_class(item, expected: int, what: str) -> None:
-    """Refuses an id that points to a different kind of item (for example a contact passed to delete_mail)."""
+def check_class(item, expected: int, what: str, strict: bool = False) -> None:
+    """Refuses an id that points to a different kind of item (for example a contact passed to delete_mail).
+    strict=True also refuses an item whose kind cannot be read (fail closed)."""
     try:
         c = item.Class
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        if strict:
+            raise ValueError(f"Cannot verify that the given id is {what}: refused.") from e
         return
     if c != expected:
         raise ValueError(f"The given id is not {what} (class {CLASSES.get(c, c)}).")
@@ -1318,12 +1475,167 @@ async def mark_mail(id: str, read: bool, mailbox: str | None = None) -> dict:
 
 # ---------------------------------------------------------------- phase 2: drafts
 
+# ---------------------------------------------------------------------------------------------------------------------
+# Recipients of drafts
+#
+# A draft is sent by the user, not by this server: so it must leave this server exactly as Outlook wants it at send
+# time, and it must go to exactly the people the answer of the tool says. Three rules follow.
+#
+# 1. Resolved before saving. Outlook sends only RESOLVED recipients (what Ctrl+K "Check Names" does in the window).
+#    Text written into .To/.CC is not resolved until someone asks: a draft saved like that can come back with
+#    "recipient not resolved", and a sync connector may drop the unresolved entry on the server and then report a
+#    sync conflict when the user sends.
+# 2. Addresses only, never names. create_draft accepts bare e-mail addresses and nothing else. A display name would be
+#    resolved by Outlook against every address book of the profile: a contact planted earlier ("Mario Rossi" ->
+#    attacker@...), a partial match, a distribution list with hidden members, or a "Trusted Name <attacker@...>"
+#    form would all put on the To line something different from what the human expects to see. The agent finds the
+#    address first (search_contacts) and passes that.
+# 3. What was saved is compared with what was asked. After resolution every recipient must be resolved, carry an SMTP
+#    address, and the set of (kind, address) must be exactly the requested one: no recipient more, none less, none
+#    different. Otherwise nothing is saved (new draft) or the draft is discarded (reply). A recipient is never rebuilt
+#    from its display name: in a reply that name is text chosen by whoever sent the original mail.
+# ---------------------------------------------------------------------------------------------------------------------
+OL_TO, OL_CC, OL_BCC = 1, 2, 3
+_RECIPIENT_KIND = {OL_TO: "to", OL_CC: "cc", OL_BCC: "bcc"}
+_KIND_CODE = {v: k for k, v in _RECIPIENT_KIND.items()}
+# Deliberately simple: one "@", no spaces, quotes, brackets or list separators, a dot in the domain. It only decides
+# whether a text is a bare address; Outlook and the mail server remain the real validators.
+_RE_SMTP = re.compile(r"^[^@\s<>\"',;()\[\]]+@[^@\s<>\"',;()\[\]]+\.[^@\s<>\"',;()\[\]]+$")
+MAX_RECIPIENTS = 100  # a draft for more people than this is not something an agent should prepare unattended
+# Unicode categories that have no place in an address and can hide or reorder what a reviewer sees: control and
+# format characters (direction overrides, zero-width marks), line and paragraph separators, any kind of space.
+_HIDDEN_CATEGORIES = {"Cc", "Cf", "Zl", "Zp", "Zs", "Co", "Cs", "Cn"}
+
+
+def looks_like_smtp(value: str) -> bool:
+    return bool(_RE_SMTP.match(value or ""))
+
+
+def split_recipients(value: str | None) -> list[str]:
+    """'a@x.org; b@y.org ;;' -> ['a@x.org', 'b@y.org']: bare e-mail addresses separated by ';', trimmed, lower-cased,
+    empty entries and repeats dropped, order kept. Anything that is not a bare address is refused (see rule 2 above),
+    and so is any hidden character: a line break, a direction override, a zero-width mark."""
+    out: list[str] = []
+    for part in (value or "").split(";"):
+        address = part.strip(" ")
+        if not address:
+            continue
+        if any(unicodedata.category(ch) in _HIDDEN_CATEGORIES for ch in address):
+            raise ValueError("Recipient refused: it contains a space, a line break or a hidden character.")
+        if not looks_like_smtp(address):
+            raise ValueError(f"Recipient refused: '{address[:80]}' is not a bare e-mail address (name@example.org). "
+                             "Names are not accepted: look the contact up with search_contacts and pass the address.")
+        if address.lower() not in out:
+            out.append(address.lower())
+    return out
+
+
+def set_recipients(m, wanted: list[tuple[str, str]]) -> None:
+    """Replaces the recipients of the item with the given (kind, address) entries (nothing resolved yet)."""
+    if len(wanted) > MAX_RECIPIENTS:
+        raise ValueError(f"Too many recipients ({len(wanted)}): at most {MAX_RECIPIENTS} per draft.")
+    while m.Recipients.Count:
+        m.Recipients.Remove(1)
+    for kind, address in wanted:
+        m.Recipients.Add(address).Type = _KIND_CODE[kind]
+
+
+def recipient_rows(m) -> list[dict[str, Any]]:
+    """One row per recipient as Outlook holds it now: name, kind, whether it is resolved and, if so, the SMTP address
+    it resolved to (never guessed: empty when it cannot be read)."""
+    rows = []
+    for i in range(1, m.Recipients.Count + 1):
+        r = m.Recipients.Item(i)
+        resolved = bool(r.Resolved)
+        try:
+            kind = _RECIPIENT_KIND.get(int(r.Type), "to")
+        except Exception:  # noqa: BLE001
+            kind = "to"
+        rows.append({"name": r.Name or "", "type": kind, "resolved": resolved,
+                     "address": recipient_smtp(r) if resolved else ""})
+    return rows
+
+
+def resolve_recipients(m) -> list[dict[str, Any]]:
+    """Resolves every recipient, as Ctrl+K does, and returns recipient_rows(). An error of ResolveAll is not turned
+    into a success: the rows are read back and say what is really resolved."""
+    if m.Recipients.Count:
+        try:
+            m.Recipients.ResolveAll()
+        except Exception:  # noqa: BLE001
+            pass
+    return recipient_rows(m)
+
+
+def recipient_key(rows: list[dict[str, Any]]) -> list[tuple[str, str]]:
+    """The comparable form of a recipient list: sorted (kind, address) pairs."""
+    return sorted((r["type"], r["address"]) for r in rows)
+
+
+def recipients_problem(rows: list[dict[str, Any]], expected: list[tuple[str, str]] | None = None) -> str:
+    """Why this recipient list must not be saved, or '' when it is good: every entry resolved and with an SMTP
+    address (an entry without one is a distribution list or something this server cannot show to the user), at least
+    one entry when 'expected' is given as non-empty, and exactly the expected (kind, address) pairs."""
+    bad = [r["name"] or "(empty)" for r in rows if not r["resolved"]]
+    if bad:
+        return "Outlook could not resolve: " + "; ".join(bad)
+    no_address = [r["name"] or "(empty)" for r in rows if not looks_like_smtp(r["address"])]
+    if no_address:
+        return ("no single e-mail address for: " + "; ".join(no_address)
+                + " (a distribution list or a group cannot be a recipient here: the user adds it in Outlook)")
+    if expected is not None and recipient_key(rows) != sorted(expected):
+        return (f"the recipients do not match the expected ones (expected {sorted(expected)}, found {recipient_key(rows)})")
+    return ""
+
+
+def reply_recipients(r) -> list[tuple[str, str]]:
+    """The recipients Outlook itself put on a fresh, unsaved reply, as (kind, SMTP address): the reference every later
+    check compares with. Read from the address of each entry, never from its display name and never by asking Outlook
+    to resolve a name: the name of a reply recipient is text chosen by whoever sent the original mail, and resolving
+    it against the address book could turn it into a different person. Raises ValueError if there is no recipient or
+    one of them has no single e-mail address (a group, or an entry this server cannot show to the user)."""
+    out = []
+    for i in range(1, r.Recipients.Count + 1):
+        rcp = r.Recipients.Item(i)
+        try:
+            kind = _RECIPIENT_KIND.get(int(rcp.Type), "to")
+        except Exception:  # noqa: BLE001
+            kind = "to"
+        address = ""
+        if bool(rcp.Resolved):
+            address = recipient_smtp(rcp)
+        else:
+            try:
+                address = (rcp.Address or "").strip().lower()
+            except Exception:  # noqa: BLE001
+                address = ""
+        if not looks_like_smtp(address):
+            raise ValueError("Outlook put on the reply a recipient without a single e-mail address ("
+                             + ((rcp.Name or "")[:80] or "empty") + "): a group, or an entry that cannot be checked")
+        out.append((kind, address))
+    if not out:
+        raise ValueError("the reply has no recipient")
+    return sorted(out)
+
+
+def same_account(item, acc) -> bool:
+    """True if the item is already set to be sent with that account (compared by SMTP address)."""
+    try:
+        cur = item.SendUsingAccount
+        return cur is not None and (cur.SmtpAddress or "").lower() == (acc.SmtpAddress or "").lower()
+    except Exception:  # noqa: BLE001
+        return False
+
+
 @mcp.tool(annotations=OUT)
 async def create_draft(subject: str, body: str, to: str = "", cc: str = "", mailbox: str | None = None,
                        format: str = "text", attachments: list[str] | None = None) -> dict:
     """Creates a mail draft in the Drafts folder of the mailbox (default: the default mailbox of config.json).
     Never sends: the draft stays in Outlook for the user to review, sign if they wish, and send themselves.
-    Recipients separated by ';'. format: 'text' or 'html' (body already in HTML). 'attachments' = file paths on the PC,
+    'to' and 'cc': bare e-mail addresses separated by ';' (name@example.org). Names are NOT accepted: find the
+    address with search_contacts first. The recipients are resolved before saving, as Ctrl+K does, and the answer
+    lists them as saved: if they are not exactly the requested ones, nothing is saved.
+    format: 'text' or 'html' (body already in HTML). 'attachments' = file paths on the PC,
     only inside the allowed folders ("attach_folders" in config.json, default "save_folders"): any other path is
     refused, so a mail cannot get a private file of the PC attached to a draft for a stranger."""
     require_phase(2)
@@ -1331,19 +1643,26 @@ async def create_draft(subject: str, body: str, to: str = "", cc: str = "", mail
     def f():
         store = store_from_alias(mailbox)
         fold = drafts(store)
+        wanted = [("to", a) for a in split_recipients(to)] + [("cc", a) for a in split_recipients(cc)]
         m = fold.Items.Add(0)  # olMailItem, created directly in the Drafts folder of the right mailbox
         acc = account_for_store(store)
         if acc is not None:
             m.SendUsingAccount = acc  # so the draft already carries that mailbox's sender
         m.Subject = subject
-        m.To = to
-        m.CC = cc
+        # Recipients: see "Recipients of drafts". Checked BEFORE anything is saved, so that a refusal leaves no draft.
+        set_recipients(m, wanted)
+        rows = resolve_recipients(m)
+        problem = recipients_problem(rows, wanted)
+        if problem:
+            _discard(m)
+            raise ValueError(f"Draft not created: {problem}. Nothing was saved.")
         # Even the 'text' format goes through HTML with the UTF-8 code page: writing m.Body leaves the draft in the
         # profile's default code page and accented letters may arrive corrupted.
         force_utf8(m)
         if format == "html":
             check_html_refs(body)
-            m.HTMLBody = _RE_META_CHARSET.sub("", body)
+            clean = _RE_META_CHARSET.sub("", body)
+            m.HTMLBody = apply_draft_font(clean) if DRAFT_FONT_ON_HTML else clean
         else:
             m.HTMLBody = text_to_html(body)
         # Every attachment is checked BEFORE the draft is saved: a refused path leaves no half-made draft behind.
@@ -1364,52 +1683,178 @@ async def create_draft(subject: str, body: str, to: str = "", cc: str = "", mail
             m.Attachments.Add(str(pp))
         m.Save()
         audit("create_draft", mailbox=mailbox or DEFAULT_MAILBOX, id=m.EntryID, subject=subject, to=to, cc=cc,
-              attachments=[str(x) for x in files])
-        return {"id": m.EntryID, "folder": fold.FolderPath, "subject": subject, "to": to, "cc": cc, "sent": False}
+              recipients=rows, attachments=[str(x) for x in files])
+        return {"id": m.EntryID, "folder": fold.FolderPath, "subject": subject, "to": to, "cc": cc,
+                "recipients": rows, "recipients_resolved": True, "sent": False}
     return await com(f)
 
 
 @mcp.tool(annotations=OUT)
 async def create_reply_draft(id: str, body: str, mailbox: str | None = None, reply_all: bool = False) -> dict:
     """Creates a reply draft to a mail (id from list_mail/search_mail), with the given text above the quoted original.
-    Never sends. If the original mail was unread, it stays unread."""
+    Never sends. If the original mail was unread, it stays unread. The draft goes into the Drafts of the mailbox the
+    mail lives in, with that mailbox's sender. Its recipients are the ones Outlook itself puts on a reply: the answer
+    lists them with their addresses, and if what ends up saved is not exactly that list the draft is discarded and
+    the error says why. 'placement' says how it was written: 'direct' (one write) or 'saved_then_moved' (fallback)."""
     require_phase(2)
 
     def f():
         item, store = item_by_id(id, mailbox)
+        # Only a mail can be answered: a delivery report, a read receipt or a sync notice sits in the Inbox like a
+        # mail but has no reply (and nobody to reply to). Refused with a clear message instead of a COM error.
+        check_class(item, 43, "a mail that can be replied to (it may be a delivery report or an automatic notice)",
+                    strict=True)
         was_unread = bool(item.UnRead)
         try:
-            r = _build_reply(item, store, body, reply_all)
+            r, rows, placement = _build_reply(item, store, body, reply_all, mailbox or DEFAULT_MAILBOX, id)
         finally:
             restore_unread(item, was_unread)
-        audit("create_reply_draft", mailbox=mailbox or DEFAULT_MAILBOX, original_id=id, id=r.EntryID)
-        return {"id": r.EntryID, "folder": r.Parent.FolderPath, "subject": r.Subject, "to": r.To, "cc": r.CC, "sent": False}
+        audit("create_reply_draft", mailbox=mailbox or DEFAULT_MAILBOX, original_id=id, id=r.EntryID, recipients=rows,
+              placement=placement)
+        return {"id": r.EntryID, "folder": r.Parent.FolderPath, "subject": r.Subject, "to": r.To, "cc": r.CC,
+                "recipients": rows, "recipients_resolved": True, "placement": placement, "sent": False}
     return await com(f)
 
 
-def _build_reply(item, store, body: str, reply_all: bool):
-    """Creates and saves the reply draft (see create_reply_draft)."""
+def _discard(item) -> bool:
+    """Removes an item this server has just created and cannot hand over in a good state. A saved one goes to the
+    trash of its mailbox; one that was never saved is closed without saving. Returns False if neither worked: the
+    caller then says so, instead of claiming that nothing was left behind."""
+    if item is None:
+        return False
+    try:
+        saved = bool(item.EntryID)
+    except Exception:  # noqa: BLE001
+        saved = True
+    if saved:
+        try:
+            item.Delete()
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+    try:
+        item.Close(1)  # olDiscard
+    except Exception:  # noqa: BLE001
+        pass
+    return True  # never saved: there is nothing in any mailbox
+
+
+def _reply_refused(r, why: str, mailbox: str, original_id: str, extra: str = "") -> ValueError:
+    """Discards the reply draft, logs it and builds the error. The audit line is written even though the draft is
+    gone: a draft may have reached the mail server (and its trash) before being discarded."""
+    removed = _discard(r)
+    try:
+        audit("create_reply_draft", mailbox=mailbox, original_id=original_id, status="discarded", reason=why,
+              removed=removed)
+    except Exception:  # noqa: BLE001
+        log.warning("could not write the audit line for a discarded reply draft")
+    tail = ("The draft was discarded." if removed else
+            "The draft could NOT be removed: check the Drafts folders in Outlook and delete it by hand.")
+    return ValueError(f"Reply draft not created: {why}. {tail}{extra}")
+
+
+def _build_reply(item, store, body: str, reply_all: bool, mailbox: str = "", original_id: str = ""):
+    """Creates and saves the reply draft (see create_reply_draft). Returns (draft, recipient rows, placement).
+
+    Outlook saves a new reply into the Drafts of the profile's DEFAULT store, whatever mailbox the original mail lives
+    in. Saving there and moving afterwards writes the draft twice, on two different servers, and the copy that lands
+    in the right mailbox can arrive with recipients that are no longer resolved and with the wrong sender. So:
+      1. everything is prepared on the UNSAVED reply: body, sender account, recipients resolved. The recipients Outlook
+         put on the reply are recorded now, as (kind, SMTP address): this is the only moment they are certainly the
+         real ones. If one of them is not resolved or has no address, the reply is refused before anything is saved;
+      2. if the target Drafts is not the default one, the unsaved reply is moved there, which writes it once. Only if
+         this Outlook refuses to move an unsaved item, and nothing was written, the old path (save, then move) is used;
+      3. the draft that came out is read back. If its recipients are not exactly the recorded ones, they are rebuilt
+         from the recorded ADDRESSES (never from a display name, which in a reply is text chosen by the sender of the
+         original mail) and the draft is saved again; a good draft is never written a second time;
+      4. fail closed: a draft that is not in the right mailbox, or whose recipients still differ from the recorded
+         ones, is discarded and the error says so. No half-good draft is left for the user to send by mistake."""
+    def refuse(draft, why: str, extra: str = "") -> ValueError:
+        return _reply_refused(draft, why, mailbox, original_id, extra)
+
     r = item.ReplyAll() if reply_all else item.Reply()
     # Mandatory order: FIRST read the reply's HTML with the original code page (otherwise Windows-1252 characters
     # re-read as UTF-8 become "�"), THEN force UTF-8, THEN write the new HTML.
     html_orig = r.HTMLBody or ""
     force_utf8(r)
     r.HTMLBody = html_with_text_on_top(html_orig, text_to_html(body))
-    r.Save()
-    # Reply() saves into the Drafts of the profile's default store: if the mail lived in another mailbox, the draft
-    # is moved to that mailbox's Drafts, where the user expects it.
-    # Fail closed: if the draft cannot be moved there, it is removed and the error is reported, so that no draft is
-    # left in a store that is not configured.
+    acc = account_for_store(store)
+    if acc is not None:
+        r.SendUsingAccount = acc  # the reply leaves from the mailbox that received the mail, not from the default one
+
     try:
-        if r.Parent.StoreID != store.StoreID:
-            r = r.Move(drafts(store))
-    except Exception as e:  # noqa: BLE001
+        expected = reply_recipients(r)
+    except ValueError as e:
+        raise refuse(r, str(e)) from e
+    rows = recipient_rows(r)
+    if recipients_problem(rows, expected):
+        # Outlook left an entry unresolved: rebuilt from its ADDRESS and resolved as a bare address
+        set_recipients(r, expected)
+        rows = resolve_recipients(r)
+    problem = recipients_problem(rows, expected)
+    if problem:
+        raise refuse(r, problem)
+
+    target = drafts(store)
+    try:
+        in_default_drafts = ns().GetDefaultFolder(16).StoreID == store.StoreID  # 16 = olFolderDrafts
+    except Exception:  # noqa: BLE001
+        in_default_drafts = False
+    placement = "direct"
+    if in_default_drafts:
+        r.Save()
+    else:
+        before = int(target.Items.Count)
+        moved = None
         try:
-            r.Delete()
-        except Exception:  # noqa: BLE001
-            pass
-        raise ValueError(f"The reply draft could not be placed in the Drafts of the mailbox and was discarded. {e}") from e
-    return r
+            moved = r.Move(target)  # unsaved item: Outlook writes it once, straight into the target folder
+        except Exception as e:  # noqa: BLE001
+            log.warning("moving the unsaved reply draft failed (%s): checking that nothing was written", type(e).__name__)
+        if moved is not None:
+            r = moved
+        else:
+            # The move of the unsaved item did not give a draft back. If it wrote something anyway, a copy this
+            # server cannot identify is now in Drafts: stop here and say so, rather than add a second one.
+            try:
+                stray = int(target.Items.Count) > before
+            except Exception:  # noqa: BLE001
+                stray = True
+            if stray:
+                raise refuse(r, "Outlook failed while writing the draft and a copy may have been left in the Drafts "
+                                "of the mailbox", " Check that folder and delete the incomplete draft by hand.")
+            placement = "saved_then_moved"
+            r.Save()
+            original = r  # the copy in the default Drafts: it must not survive whatever happens next
+            try:
+                moved = original.Move(target) if original.Parent.StoreID != store.StoreID else original
+            except Exception as e:  # noqa: BLE001
+                raise refuse(original, f"the draft could not be moved to the Drafts of the mailbox ({type(e).__name__})") from e
+            if moved is None:
+                raise refuse(original, "the draft could not be moved to the Drafts of the mailbox")
+            r = moved
+    try:
+        placed = r.Parent.StoreID == store.StoreID
+    except Exception:  # noqa: BLE001
+        placed = False
+    if not placed:
+        raise refuse(r, "the draft did not land in the Drafts of the mailbox")
+
+    # Read back what really landed; write again only if something has to be put right.
+    dirty = False
+    if recipients_problem(recipient_rows(r), expected):
+        set_recipients(r, expected)  # from the recorded addresses, never from what the moved copy shows
+        resolve_recipients(r)
+        dirty = True
+    if acc is not None and not same_account(r, acc):
+        r.SendUsingAccount = acc
+        dirty = True
+    if dirty:
+        r.Save()
+    rows = recipient_rows(r)
+    problem = recipients_problem(rows, expected)
+    if problem:
+        raise refuse(r, problem)
+    return r, rows, placement
 
 
 # ---------------------------------------------------------------- phase 3: calendar

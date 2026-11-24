@@ -3,6 +3,66 @@
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-11-24
+
+Reviewed by an independent reviewer with no context before release; the findings are fixed in this version.
+The project is now declared **beta** in the README: in daily use, still being tested and improved, tried on one
+environment only.
+
+### Changed
+- **`create_draft` accepts bare e-mail addresses only** in `to` and `cc`. Names and `Name <address>` forms, accepted
+  until 1.0.0, are refused: Outlook resolves a name against every address book of the profile, so a contact planted
+  earlier, a partial match or a distribution list could put on the To line someone the user does not expect. Look the
+  address up with `search_contacts` and pass that.
+- The default font of text drafts is Aptos 12 pt (it was Calibri 11 pt); see `draft_font` below.
+
+### Fixed
+- Drafts could bounce with "recipient not resolved" when the user sent them, and a mail server that syncs Drafts
+  could report sync conflicts on them: `create_draft` and `create_reply_draft` wrote the recipients as plain text and
+  never asked Outlook to resolve them. Recipients are now resolved before the draft is saved.
+- `create_reply_draft` saved the reply in the Drafts of the profile's default store and then moved it to the mailbox
+  of the original mail: two writes on two servers, and a copy that could arrive with unresolved recipients. The reply
+  is now normally written once, straight into the right Drafts; the old save-then-move path remains only as a
+  fallback, and the answer says which one was used (`placement`).
+- `create_reply_draft` did not set the sender: the reply now carries the account of the mailbox the original lives in.
+- `create_reply_draft` on a delivery report or another item that is not a mail failed with a raw COM error: it is now
+  refused with a message that says why.
+- `test_accents.py`: replied to the latest item of the Inbox whatever it was and crashed on a delivery report (it now
+  picks the latest real mail); stopped when the first save folder and the first attach folder were the same folder;
+  left its reply draft, a reply to a real mail, in Drafts.
+
+### Security
+- What is saved is compared with what was asked. After resolution every recipient must be resolved, carry a single
+  SMTP address and be exactly one of the requested ones, with the same kind (To, Cc): otherwise nothing is saved. A
+  recipient that resolves without an address (a distribution list) is refused.
+- Reply recipients are recorded by address on the unsaved reply and never rebuilt from a display name, which in a
+  reply is text chosen by the sender of the original mail, nor resolved by name against the address book. If the
+  saved draft does not carry exactly the recorded recipients it is rebuilt from the recorded addresses, and discarded
+  if that fails. A reply with no recipient, or with a recipient that has no single address, is refused before saving.
+- Hidden characters in a recipient are refused: line breaks, control and format characters (direction overrides,
+  zero-width marks), any kind of space. At most 100 recipients per draft.
+- No orphan drafts: if Outlook fails while writing a reply and a copy may have been left behind, the tool stops and
+  says so instead of writing a second one; a draft that cannot be removed is reported as such, not as "discarded";
+  every discarded reply is written to the audit log. The answer and the audit log list the saved recipients.
+- HTML reference filter for drafts: references hidden behind HTML entities (`&#92;&#92;host`, `fi&#108;e:`), a space
+  after the quote in `url('...')` and backtick-quoted attributes are now refused too.
+- The `draft_font` setting ends up in a style attribute: it is validated at start-up (plain font names, a real number
+  from 6 to 36, a real true/false, no unknown keys) and is never taken from a tool argument.
+
+### Added
+- `draft_font` in `config.json` (default Aptos 12 pt with Arial, Helvetica, sans-serif as fallbacks): the text the
+  server writes into drafts carries an explicit font. In HTML drafts it is added only to block elements whose inline
+  style sets no font, and not at all when the HTML brings its own style sheet. Before, HTML drafts had no font at all.
+- `recipients`, `recipients_resolved` and (for replies) `placement` in the answers of the draft tools.
+- 28 new unit tests (50 in all), among them the reply draft against a fake profile (where it is written, how often,
+  to whom, what is left behind on failure), and 17 new end-to-end checks in `test_accents.py` (73 in all).
+
+### Known limits
+- A bare address that Outlook resolves to an Exchange directory entry with a different primary address (an alias)
+  is refused with a message that shows both: pass the primary address.
+- The behaviour of moving an unsaved reply between two mail stores was verified on one Outlook (2024, one profile
+  with two accounts). `placement` tells what your Outlook did.
+
 ## [1.0.0] - 2026-11-10
 
 First tagged release, after two independent security reviews.

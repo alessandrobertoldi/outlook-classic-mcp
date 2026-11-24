@@ -36,6 +36,13 @@
     "C:\\Users\\<your user>\\Documents\\Claude\\to-send"
   ],
 
+  "_draft_font": "Optional. Font of the text the server writes into drafts (new drafts and the new text of replies, never the quoted original). 'family' = 1 to 8 font names separated by commas, plain words only (the later ones are fallbacks for readers who lack the first). 'size_pt' = 6 to 36. 'apply_to_html': true = also added to HTML drafts, only on block elements whose inline style sets no font, and never when the HTML has its own style sheet; false = HTML drafts are left exactly as written. Wrong types or unknown keys stop the server at start-up.",
+  "draft_font": {
+    "family": "Aptos, Arial, Helvetica, sans-serif",
+    "size_pt": 12,
+    "apply_to_html": true
+  },
+
   "_deletion_enabled": "true = delete_mail and delete_event are active (they move to the trash, never delete permanently). false or absent = disabled.",
   "deletion_enabled": false,
 
