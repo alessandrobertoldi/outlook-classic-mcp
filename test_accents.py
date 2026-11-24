@@ -23,6 +23,7 @@
 # Test files go into a subfolder "accent_test_<date>" of the FIRST folder in "save_folders" and of the FIRST folder
 # in "attach_folders", both created and then removed by the test.
 # RESULT: the last line must be "RESULT: ALL OK".
+# --quick skips the wait (up to 4 minutes) for the mail server to synchronise the drafts created by the test.
 
 import asyncio
 import datetime as dt
@@ -39,6 +40,12 @@ import server  # noqa: E402
 
 TEXT = "Accent test: già servirà così perché più città è caffè àèéìòù ÀÈÉÌÒÙ ñ ü ß € the typographic apostrophe ’ and “curly quotes”."
 SIGNS = ("Ã", "â€", "Â", "�")
+# Western accented letters ONLY: no euro sign, no typographic quotes. Such a text fits ISO-8859-1 and Windows-1252, so
+# Outlook would store the draft in a legacy code page: the case in which a sync connector corrupted the accents. TEXT
+# above cannot show it, because its euro sign and curly quotes make Outlook choose UTF-8 on their own.
+LATIN = "Accent test: già servirà così perché più città è caffè àèéìòù ÀÈÉÌÒÙ."
+QUICK = "--quick" in sys.argv  # skips the wait for the mail server's synchronisation (up to 4 minutes)
+SYNC_WAIT_S = 240
 KEEP = "--keep" in sys.argv
 created: list[tuple[str, str]] = []  # (description, entry_id)
 results: list[tuple[str, bool, str]] = []
@@ -110,6 +117,82 @@ async def check_draft_font(name: str, eid: str) -> None:
     results.append((name + f": draft font ({first})", ok, "" if ok else html[:300]))
 
 
+def _sync_state(eid: str) -> dict:
+    it = server.ns().GetItemFromID(eid)
+    try:
+        sender = it.SenderEmailAddress or ""
+    except Exception:  # noqa: BLE001
+        sender = ""
+    return {"cp": int(it.InternetCodepage), "body": str(it.Body or "")[:1500], "html": str(it.HTMLBody or ""),
+            "sender": sender, "size": int(it.Size)}
+
+
+async def sync_drafts_create() -> list[dict]:
+    """Drafts with Western accented letters only, created first so that the mail server synchronises them while the
+    other checks run: a new text draft, a new HTML draft and a reply (to a mail in a legacy code page when there is
+    one, the hardest case)."""
+    made = []
+    b = await server.create_draft(subject="ACCENT TEST sync text draft", body=LATIN, to=TEST_RECIPIENT)
+    created.append(("sync text draft", b["id"]))
+    made.append({"name": "after sync, create_draft (text, Western letters only)", "id": b["id"], "answer": b})
+    b = await server.create_draft(subject="ACCENT TEST sync html draft", to=TEST_RECIPIENT, format="html",
+                                  body=f"<html><body><p>{LATIN}</p></body></html>")
+    created.append(("sync html draft", b["id"]))
+    made.append({"name": "after sync, create_draft (html, Western letters only)", "id": b["id"], "answer": b})
+    mails = await real_mails()
+
+    def legacy_first():
+        ns = server.ns()
+        for m in mails:
+            try:
+                if int(ns.GetItemFromID(m["id"]).InternetCodepage) != server.UTF8_CPID:
+                    return m
+            except Exception:  # noqa: BLE001
+                pass
+        return mails[0] if mails else None
+    orig = await server.com(legacy_first)
+    if orig:
+        b = await server.create_reply_draft(orig["id"], body=LATIN)
+        created.append(("reply draft", b["id"]))
+        made.append({"name": "after sync, create_reply_draft (Western letters only)", "id": b["id"], "answer": b})
+    for m in made:
+        m["first"] = await server.com(lambda i=m["id"]: _sync_state(i))
+        enc = m["answer"].get("encoding") or {}
+        ok = m["first"]["cp"] == server.UTF8_CPID and enc.get("utf8") is True and "warning" not in enc
+        results.append((m["name"].replace("after sync, ", "") + ": stored as UTF-8 and reported so", ok,
+                        "" if ok else f"InternetCodepage={m['first']['cp']} encoding={enc}"))
+    return made
+
+
+async def sync_drafts_check(made: list[dict]) -> None:
+    """Reads the same drafts again after the mail server synchronised them. A synchronised draft gets its sender
+    filled in and usually changes size; when no such sign is seen within SYNC_WAIT_S the drafts are checked anyway
+    and a NOTE says that the synchronisation was not observed (a mailbox that does not synchronise Drafts)."""
+    if QUICK:
+        print("NOTE: --quick, the drafts were not read again after the synchronisation.")
+        return
+    pending = {m["id"] for m in made}
+    deadline = time.monotonic() + SYNC_WAIT_S
+    while pending and time.monotonic() < deadline:
+        await asyncio.sleep(15)
+        for m in made:
+            if m["id"] in pending:
+                st = await server.com(lambda i=m["id"]: _sync_state(i))
+                if st["sender"] and st["size"] != m["first"]["size"]:
+                    pending.discard(m["id"])
+    if pending:
+        print(f"NOTE: synchronisation not observed for {len(pending)} of {len(made)} drafts within {SYNC_WAIT_S} s.")
+    else:
+        print(f"NOTE: synchronisation observed for all {len(made)} drafts.")
+    await asyncio.sleep(20)  # let everything settle
+    for m in made:
+        st = await server.com(lambda i=m["id"]: _sync_state(i))
+        ok = (st["cp"] == server.UTF8_CPID and LATIN in st["body"] and "citt\u00e0" in st["html"]
+              and not any(sg in st["body"] or sg in st["html"][:4000] for sg in SIGNS))
+        results.append((m["name"] + ": accents intact, still UTF-8", ok,
+                        "" if ok else f"InternetCodepage={st['cp']} body={st['body'][:120]!r}"))
+
+
 def check(name: str, got: str, expected: str = TEXT) -> None:
     ok = expected in (got or "") and not any(sg in (got or "") for sg in SIGNS)
     detail = "" if ok else (got or "")[:300].replace("\r", " ").replace("\n", " ")
@@ -119,6 +202,9 @@ def check(name: str, got: str, expected: str = TEXT) -> None:
 async def main() -> None:
     status = await server.outlook_status()
     print("Outlook", status["outlook_version"], "phase", status["phase"])
+
+    # 0. drafts for the check after synchronisation: created first, read again at the end
+    sync_made = await sync_drafts_create()
 
     # 1. text draft
     b = await server.create_draft(subject="ACCENT TEST text draft", body=TEXT, to=TEST_RECIPIENT)
@@ -342,6 +428,9 @@ async def main() -> None:
 
     # 7. security guards
     await security_checks()
+
+    # last: the drafts created first, read again after the mail server synchronised them
+    await sync_drafts_check(sync_made)
 
 
 async def refused(name: str, coro) -> None:

@@ -3,6 +3,31 @@
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.1.1] - 2026-11-24
+
+### Fixed
+- **Accented letters of a draft could reach the recipient corrupted** ("già" as "giÃ "). Outlook, left to select the
+  encoding of outgoing messages by itself, stores a draft in a legacy code page whenever its text fits one: a draft
+  with Western accented letters only, or a reply to a mail written in ISO-8859-1. `InternetCodepage` set by the server
+  is overridden when the draft is saved. A sync connector of a third-party mail server then returned such drafts with
+  the bytes converted and the code page label unchanged. Reproduced on a real profile, for new drafts and for
+  replies; drafts stored as UTF-8 were never affected. The server now adds one invisible character (ZERO WIDTH SPACE,
+  U+200B) after the text it writes, which makes Outlook choose UTF-8 on its own. It can be switched off with
+  `"utf8_marker": false`.
+- 1.1.0 did not catch it because the end-to-end test read the drafts back at once, before any synchronisation, and
+  its test text contained a euro sign and typographic quotes, which force UTF-8 by themselves. `test_accents.py` now
+  also creates drafts with Western accented letters only and reads them again after the synchronisation (`--quick`
+  skips the wait).
+
+### Added
+- `create_draft` and `create_reply_draft` answer with `encoding`: the code page Outlook really stored, and a warning
+  when it is not UTF-8.
+
+### Fixed (messages)
+- `create_draft` called with a name instead of an address ("Mario Rossi") answered "it contains a space, a line break
+  or a hidden character": true, but no help. It now says that the text is not a bare e-mail address and that the
+  contact has to be looked up with `search_contacts`. Hidden characters keep their own message.
+
 ## [1.1.0] - 2026-11-24
 
 Reviewed by an independent reviewer with no context before release; the findings are fixed in this version.

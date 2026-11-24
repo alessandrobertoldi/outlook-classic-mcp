@@ -43,6 +43,9 @@
     "apply_to_html": true
   },
 
+  "_utf8_marker": "Optional, default true. Adds one invisible character (ZERO WIDTH SPACE) after the text the server writes into a draft, so that Outlook stores the draft as UTF-8: drafts stored in a legacy code page can get their accented letters corrupted by the synchronisation of some mail servers. false only if Outlook's preferred encoding for outgoing messages is UTF-8 and the automatic selection is off.",
+  "utf8_marker": true,
+
   "_deletion_enabled": "true = delete_mail and delete_event are active (they move to the trash, never delete permanently). false or absent = disabled.",
   "deletion_enabled": false,
 

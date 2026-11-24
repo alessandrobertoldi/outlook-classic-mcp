@@ -71,7 +71,7 @@ from mcp.types import ToolAnnotations
 # Configuration
 # ----------------------------------------------------------------------------
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 
 # The configuration lives in config.json, next to this file (or in the file named by the environment variable
 # OUTLOOK_CLASSIC_MCP_CONFIG, used by the unit tests). Without it the server stops with a clear message:
@@ -198,6 +198,22 @@ def parse_draft_font(cfg) -> tuple[str, float, bool]:
         raise ValueError('config.json: "draft_font.apply_to_html" must be true or false (without quotes).')
     return ",".join(names), float(size), on_html
 
+
+# UTF-8 marker of drafts. With "automatically select encoding for outgoing messages" (Outlook's default) Outlook stores
+# a draft in the smallest encoding that fits its text: a reply to a mail written in ISO-8859-1 or Windows-1252, or a
+# draft whose text has only Western accented letters, is saved in that legacy code page whatever this server asks for
+# (InternetCodepage is overridden at save time). Some sync connectors of third-party mail servers then hand the draft
+# back with its bytes converted and its code page label unchanged: the accented letters of the draft become "Ã " and
+# the like, and that is what the recipient receives. Observed and reproduced on a real profile; a draft stored as
+# UTF-8 is not affected. The only lever Outlook leaves is the text itself: when it contains a character that no legacy
+# code page has, Outlook chooses UTF-8 on its own. So one ZERO WIDTH SPACE (U+200B) is added after the text this server
+# writes. It is invisible, it is declared here and in the README, and it can be turned off with "utf8_marker": false
+# (then set Outlook's preferred encoding for outgoing messages to UTF-8 and switch the automatic selection off).
+UTF8_MARKER_ON = CONFIG.get("utf8_marker", True)
+if not isinstance(UTF8_MARKER_ON, bool):
+    sys.stderr.write('outlook-classic-mcp: config.json: "utf8_marker" must be true or false (without quotes).\n')
+    sys.exit(1)
+UTF8_MARKER = "&#8203;"
 
 try:
     DRAFT_FONT_FAMILY, DRAFT_FONT_SIZE, DRAFT_FONT_ON_HTML = parse_draft_font(CONFIG.get("draft_font"))
@@ -936,6 +952,36 @@ def force_utf8(item) -> None:
         pass
 
 
+_RE_BODY_CLOSE = re.compile(r"</body\s*>", re.I)
+
+
+def with_utf8_marker(html: str) -> str:
+    """Adds the UTF-8 marker (see UTF8_MARKER_ON) at the end of the body, once. Nothing when it is switched off."""
+    if not UTF8_MARKER_ON or UTF8_MARKER in html or "\u200b" in html:
+        return html
+    m = None
+    for m in _RE_BODY_CLOSE.finditer(html):
+        pass  # the last </body>
+    if m is not None:
+        return html[:m.start()] + UTF8_MARKER + html[m.start():]
+    return html + UTF8_MARKER
+
+
+def stored_encoding(item) -> dict[str, Any]:
+    """What Outlook really stored: {'code_page': N, 'utf8': bool} and, when it is not UTF-8, a 'warning' the agent
+    passes on to the user. Read after Save, because Outlook decides the encoding there."""
+    try:
+        cp = int(item.InternetCodepage)
+    except Exception:  # noqa: BLE001
+        return {"code_page": None, "utf8": None}
+    out: dict[str, Any] = {"code_page": cp, "utf8": cp == UTF8_CPID}
+    if cp != UTF8_CPID:
+        out["warning"] = (f"Outlook stored this draft in code page {cp}, not in UTF-8. With some mail servers accented "
+                          "letters of such a draft are corrupted after synchronisation: read the draft again in a "
+                          "minute before telling the user it is ready, or set \"utf8_marker\": true in config.json.")
+    return out
+
+
 def html_with_text_on_top(existing_html: str, text_html: str) -> str:
     """Inserts text_html right after <body> of the existing HTML (the quoted original in a reply), removing the
     <meta charset> tags Outlook would use to re-encode the content. Without <body>, puts it on top."""
@@ -1520,8 +1566,11 @@ def split_recipients(value: str | None) -> list[str]:
         address = part.strip(" ")
         if not address:
             continue
-        if any(unicodedata.category(ch) in _HIDDEN_CATEGORIES for ch in address):
-            raise ValueError("Recipient refused: it contains a space, a line break or a hidden character.")
+        # An ordinary space is what a name looks like ("Mario Rossi"): it gets the message that says what to do
+        # instead. Every other hidden character (line break, direction override, zero-width mark, no-break space)
+        # is reported as such, without echoing the text it was hidden in.
+        if any(ch != " " and unicodedata.category(ch) in _HIDDEN_CATEGORIES for ch in address):
+            raise ValueError("Recipient refused: it contains a line break or a hidden character.")
         if not looks_like_smtp(address):
             raise ValueError(f"Recipient refused: '{address[:80]}' is not a bare e-mail address (name@example.org). "
                              "Names are not accepted: look the contact up with search_contacts and pass the address.")
@@ -1662,9 +1711,9 @@ async def create_draft(subject: str, body: str, to: str = "", cc: str = "", mail
         if format == "html":
             check_html_refs(body)
             clean = _RE_META_CHARSET.sub("", body)
-            m.HTMLBody = apply_draft_font(clean) if DRAFT_FONT_ON_HTML else clean
+            m.HTMLBody = with_utf8_marker(apply_draft_font(clean) if DRAFT_FONT_ON_HTML else clean)
         else:
-            m.HTMLBody = text_to_html(body)
+            m.HTMLBody = with_utf8_marker(text_to_html(body))
         # Every attachment is checked BEFORE the draft is saved: a refused path leaves no half-made draft behind.
         files = []
         for p in attachments or []:
@@ -1685,7 +1734,7 @@ async def create_draft(subject: str, body: str, to: str = "", cc: str = "", mail
         audit("create_draft", mailbox=mailbox or DEFAULT_MAILBOX, id=m.EntryID, subject=subject, to=to, cc=cc,
               recipients=rows, attachments=[str(x) for x in files])
         return {"id": m.EntryID, "folder": fold.FolderPath, "subject": subject, "to": to, "cc": cc,
-                "recipients": rows, "recipients_resolved": True, "sent": False}
+                "recipients": rows, "recipients_resolved": True, "encoding": stored_encoding(m), "sent": False}
     return await com(f)
 
 
@@ -1712,7 +1761,8 @@ async def create_reply_draft(id: str, body: str, mailbox: str | None = None, rep
         audit("create_reply_draft", mailbox=mailbox or DEFAULT_MAILBOX, original_id=id, id=r.EntryID, recipients=rows,
               placement=placement)
         return {"id": r.EntryID, "folder": r.Parent.FolderPath, "subject": r.Subject, "to": r.To, "cc": r.CC,
-                "recipients": rows, "recipients_resolved": True, "placement": placement, "sent": False}
+                "recipients": rows, "recipients_resolved": True, "placement": placement,
+                "encoding": stored_encoding(r), "sent": False}
     return await com(f)
 
 
@@ -1777,7 +1827,8 @@ def _build_reply(item, store, body: str, reply_all: bool, mailbox: str = "", ori
     # re-read as UTF-8 become "�"), THEN force UTF-8, THEN write the new HTML.
     html_orig = r.HTMLBody or ""
     force_utf8(r)
-    r.HTMLBody = html_with_text_on_top(html_orig, text_to_html(body))
+    marker = UTF8_MARKER if UTF8_MARKER_ON else ""  # right after the new text: see UTF8_MARKER_ON
+    r.HTMLBody = html_with_text_on_top(html_orig, text_to_html(body) + marker)
     acc = account_for_store(store)
     if acc is not None:
         r.SendUsingAccount = acc  # the reply leaves from the mailbox that received the mail, not from the default one

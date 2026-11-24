@@ -342,6 +342,19 @@ class DraftRecipients(unittest.TestCase):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 server.split_recipients(bad)
 
+    def test_refusal_says_what_to_do(self):
+        # a name gets the message that tells the agent how to proceed; a hidden character is named as such and the
+        # text it was hidden in is not echoed back
+        for name in ("Mario Rossi", "Mario Rossi <a@example.org>", "a b@example.org"):
+            with self.assertRaises(ValueError) as cm:
+                server.split_recipients(name)
+            self.assertIn("search_contacts", str(cm.exception), name)
+        for hidden in ("a\u202eb@example.org", "a@example.org\r\nBcc: x@example.net", "Mario\u00a0Rossi"):
+            with self.assertRaises(ValueError) as cm:
+                server.split_recipients(hidden)
+            self.assertIn("hidden character", str(cm.exception), repr(hidden))
+            self.assertNotIn("example", str(cm.exception))
+
     def test_looks_like_smtp(self):
         for good in ("a@example.org", "first.last+tag@sub.example.co.uk"):
             self.assertTrue(server.looks_like_smtp(good), good)
@@ -428,6 +441,15 @@ class ReplyDraft(unittest.TestCase):
         self.assertEqual(server.recipient_key(rows), [("to", self.SENDER)])
         self.assertEqual((w.default_drafts.items, w.target_drafts.items), ([], [r]))
         self.assertTrue(server.same_account(r, w.account))
+
+    def test_utf8_marker_right_after_the_new_text(self):
+        # the marker sits in the visible new text, before the quoted original (inside a comment Outlook ignores it)
+        w = _FakeWorld(same_store=True)  # plain Save: the item returned is the one that was written
+        r, _, _ = self.build(w)
+        html = r.HTMLBody
+        self.assertEqual(html.count(server.UTF8_MARKER), 1)
+        self.assertLess(html.index("text"), html.index(server.UTF8_MARKER))
+        self.assertLess(html.index(server.UTF8_MARKER), html.index("quoted"))
 
     def test_default_mailbox_is_just_saved(self):
         w = _FakeWorld(same_store=True)
@@ -559,6 +581,33 @@ class DraftFont(unittest.TestCase):
                     {"apply_to_html": "false"}, {"apply_to_html": 0}, {"famly": "Aptos"}):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 server.parse_draft_font(bad)
+
+    def test_utf8_marker(self):
+        # one invisible character no legacy code page has, in the visible body, once: Outlook then stores UTF-8
+        self.assertTrue(server.UTF8_MARKER_ON)
+        self.assertEqual(server.with_utf8_marker("<div>a</div>"), "<div>a</div>&#8203;")
+        self.assertEqual(server.with_utf8_marker("<html><body><p>a</p></body></html>"),
+                         "<html><body><p>a</p>&#8203;</body></html>")
+        self.assertEqual(server.with_utf8_marker("<body>a</BODY ><!-- </body> -->x</body>"),
+                         "<body>a</BODY ><!-- </body> -->x&#8203;</body>")  # the last one
+        for already in ("<p>a&#8203;</p>", "<p>a\u200b</p>"):
+            self.assertEqual(server.with_utf8_marker(already), already)
+        old = server.UTF8_MARKER_ON
+        try:
+            server.UTF8_MARKER_ON = False
+            self.assertEqual(server.with_utf8_marker("<div>a</div>"), "<div>a</div>")
+        finally:
+            server.UTF8_MARKER_ON = old
+
+    def test_stored_encoding_warns_when_not_utf8(self):
+        class Item:
+            InternetCodepage = 65001
+        self.assertEqual(server.stored_encoding(Item()), {"code_page": 65001, "utf8": True})
+        Item.InternetCodepage = 28591
+        got = server.stored_encoding(Item())
+        self.assertEqual((got["code_page"], got["utf8"]), (28591, False))
+        self.assertIn("28591", got["warning"])
+        self.assertEqual(server.stored_encoding(object()), {"code_page": None, "utf8": None})
 
     def test_force_utf8_really_sets_the_code_page(self):
         # force_utf8 swallows errors on purpose (some items refuse the property): so a missing constant would pass
