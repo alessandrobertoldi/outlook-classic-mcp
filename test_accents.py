@@ -202,6 +202,9 @@ def check(name: str, got: str, expected: str = TEXT) -> None:
 async def main() -> None:
     status = await server.outlook_status()
     print("Outlook", status["outlook_version"], "phase", status["phase"])
+    # The checks below read their drafts back at once on purpose; the readiness wait (draft_ready) would refuse that.
+    # It is switched off here and tested on its own at the end, with the configured value.
+    ready_wait, server.DRAFT_READY_WAIT = server.DRAFT_READY_WAIT, 0
 
     # 0. drafts for the check after synchronisation: created first, read again at the end
     sync_made = await sync_drafts_create()
@@ -431,6 +434,44 @@ async def main() -> None:
 
     # last: the drafts created first, read again after the mail server synchronised them
     await sync_drafts_check(sync_made)
+    await readiness_check(ready_wait)
+
+
+async def readiness_check(configured: int) -> None:
+    """draft_ready on the real profile: a new draft answers "ready": false, cannot be read meanwhile, and becomes
+    ready once the mail server has synchronised it and it has stopped changing. Prints how long that took: the number
+    to put in "draft_ready_wait_seconds". Also tells whether the sent-copy folder survives the synchronisation."""
+    if QUICK:
+        print("NOTE: --quick, draft_ready was not tested.")
+        return
+    wait = configured or SYNC_WAIT_S
+    server.DRAFT_READY_WAIT = wait
+    try:
+        t0 = time.monotonic()
+        b = await server.create_draft(subject="ACCENT TEST readiness draft", body=LATIN, to=TEST_RECIPIENT)
+        created.append(("readiness draft", b["id"]))
+        results.append(("draft_ready: a new draft answers ready=false", b.get("ready") is False, str(b.get("ready"))))
+        results.append(("sent copy: folder set on the new draft", bool(b.get("sent_folder")), str(b.get("sent_folder"))))
+        await refused("draft_ready: read_mail refused while the draft settles", server.read_mail(b["id"]))
+        r: dict = {}
+        deadline = t0 + wait + 2 * server.DRAFT_SETTLE + 60
+        while time.monotonic() < deadline:
+            r = await server.draft_ready(b["id"], wait_seconds=30)
+            if r.get("ready") or r.get("gone"):
+                break
+        took = int(time.monotonic() - t0)
+        print(f"NOTE: draft_ready answered ready={r.get('ready')} after {took} s (synchronisation observed: "
+              f"{r.get('sync_observed')}, configured wait {configured} s, settle {server.DRAFT_SETTLE} s).")
+        results.append(("draft_ready: ready after the synchronisation", r.get("ready") is True and not r.get("gone"), str(r)[:300]))
+        text = r.get("text") or ""
+        results.append(("draft_ready: text returned with accents intact", LATIN in text and not any(sg in text for sg in SIGNS), text[:120]))
+        results.append(("sent copy: folder still set after the synchronisation", r.get("sent_folder") == b.get("sent_folder") and bool(r.get("sent_folder")),
+                        f"before={b.get('sent_folder')} after={r.get('sent_folder')}"))
+        if r.get("ready"):
+            again = await server.read_mail(b["id"], format="text")
+            results.append(("draft_ready: the draft can be read once it is ready", LATIN in (again.get("body") or ""), (again.get("body") or "")[:120]))
+    finally:
+        server.DRAFT_READY_WAIT = configured
 
 
 async def refused(name: str, coro) -> None:

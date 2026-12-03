@@ -10,13 +10,13 @@ A local MCP server that connects Claude (Claude desktop and Cowork) to **classic
 
 Once installed, in Claude desktop or Cowork you can say things like "any unread mail from the Smith account?", "put a phone call in my calendar on Tuesday at 10", "draft a reply to this last mail", "save the attachments of that invoice", "what is on my agenda this week", and Claude does it in your Outlook, with your accounts, without leaving the PC.
 
-Tools exposed (32):
+Tools exposed (33):
 
 | Area | Tools |
 |---|---|
 | Status and folders | `outlook_status`, `list_folders`, `create_folder` |
 | Mail | `list_mail`, `search_mail`, `read_mail` (optionally with transport headers for SPF, DKIM, DMARC), `save_attachments`, `save_mail` (.msg with SHA-256 fingerprint), `mark_mail`, `move_mail` |
-| Drafts | `create_draft`, `create_reply_draft` |
+| Drafts | `create_draft`, `create_reply_draft`, `draft_ready` |
 | Calendar | `list_events`, `read_event`, `create_event` (recurring series too), `update_event` (whole series or a single occurrence) |
 | Contacts | `search_contacts`, `list_contacts`, `read_contact`, `create_contact`, `update_contact` |
 | Tasks | `list_tasks`, `read_task`, `create_task`, `update_task` |
@@ -105,6 +105,9 @@ To update: replace the files, run `install.ps1` again if the dependencies change
 | `attach_folders` | no (none) | folders (and subfolders) `create_draft` may take attachments from; absent = no attachments; keep it separate from `save_folders` |
 | `draft_font.family`, `draft_font.size_pt`, `draft_font.apply_to_html` | no (`Aptos, Arial, Helvetica, sans-serif`, 12, true) | font of the text the server writes into drafts (new drafts and the new text of replies; never the quoted original). In HTML drafts it is added only to block elements whose inline style sets no font, and not at all when the HTML brings its own style sheet; `<pre>` is left alone. Font names are plain words, the size is 6 to 36 points, the switch is a real true/false: anything else stops the server at start-up |
 | `utf8_marker` | no (true) | adds one invisible character (ZERO WIDTH SPACE, U+200B) after the text the server writes into a draft. Outlook, when it selects the encoding of outgoing messages automatically, stores a draft in a legacy code page whenever the text fits one, and some mail servers then corrupt its accented letters during synchronisation; a character no legacy code page has makes Outlook store UTF-8. Set it to false only if you have set Outlook's preferred encoding for outgoing messages to UTF-8 and switched the automatic selection off. A real true/false |
+| `draft_ready_wait_seconds` | no (0 = off) | for mailboxes kept aligned with a mail server by a sync connector. A draft written by the server is uploaded and handed back a little later; opened meanwhile, it changes under the open window (`MAPI_E_OBJECT_CHANGED` for add-ins working on it). Above 0, a new draft answers `"ready": false` and the agent calls `draft_ready(id)` until it is true: synchronisation seen, or this many seconds passed, and no change for `draft_settle_seconds`. Meanwhile the other tools refuse to open that draft. 0 to 900; `test_accents.py` prints how long your mailbox takes |
+| `draft_settle_seconds` | no (20) | how long a draft must stay unchanged before `draft_ready` calls it ready. 0 to 300 |
+| `sent_copy_in_mailbox` | no (true) | sets the folder of the sent copy (`SaveSentMessageFolder`) to the Sent Items of the draft's own mailbox. Reported as `sent_folder`. A real true/false |
 | `deletion_enabled` | no (false) | enables `delete_mail` and `delete_event` |
 | `alert.sender`, `alert.recipient`, `alert.subject_prefix`, `alert.max_per_hour` | no | sender (an Outlook account) and only recipient of `send_alert`, subject prefix, hourly cap (10); without the section, sending is always refused |
 | `courtesy_pause_ms`, `pause_every_items` | no (10, 3) | pauses during long reads so that the Outlook window keeps breathing; re-read on the fly without a restart |

@@ -3,6 +3,25 @@
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-03
+
+For mailboxes kept aligned with a mail server by a sync connector: a draft is handed to the user only after the
+synchronisation has settled, and its sent copy is filed in the draft's own mailbox. Tested end to end on a real
+profile (86 checks).
+
+### Added
+- **`draft_ready(id)`** (tool 33) and `"draft_ready_wait_seconds"` / `"draft_settle_seconds"`. With the wait on, a new
+  draft answers `"ready": false`; the agent calls `draft_ready` until the draft has been synchronised (change key,
+  modification time, size or sender changed) and has then stayed unchanged for the settle time, or until the wait is
+  over. Each call is short (30 s at most) and polls Outlook with separate brief jobs, so Outlook is never blocked.
+  The ready answer carries the text and the encoding of the draft, so nothing has to open the draft again after it is
+  declared ready. Meanwhile every other tool refuses to open that draft. Off by default (0): nothing changes.
+- **`"sent_copy_in_mailbox"`** (default true): drafts carry `SaveSentMessageFolder` = the Sent Items of their own
+  mailbox, set before the single write. `create_draft`, `create_reply_draft` and `draft_ready` report `sent_folder`.
+- The log says when a reply draft needed a second write after the move (recipients or sending account put right).
+- `test_accents.py` tests `draft_ready` on the real profile and prints how long the synchronisation took and whether
+  the sent-copy folder survived it. 13 new unit tests (67 in all).
+
 ## [1.1.1] - 2026-11-24
 
 ### Fixed

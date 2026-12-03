@@ -46,6 +46,14 @@
   "_utf8_marker": "Optional, default true. Adds one invisible character (ZERO WIDTH SPACE) after the text the server writes into a draft, so that Outlook stores the draft as UTF-8: drafts stored in a legacy code page can get their accented letters corrupted by the synchronisation of some mail servers. false only if Outlook's preferred encoding for outgoing messages is UTF-8 and the automatic selection is off.",
   "utf8_marker": true,
 
+  "_draft_ready_wait_seconds": "Optional, default 0 (off). For mailboxes that a sync connector keeps aligned with a mail server: a draft written by the server is uploaded and handed back a little later, and if the user opens it meanwhile the item changes under the open window (MAPI_E_OBJECT_CHANGED for add-ins working on it). With a value above 0, create_draft and create_reply_draft answer \"ready\": false and the agent must call draft_ready(id) until it answers true: the synchronisation was seen, or this many seconds passed, and the draft did not change for 'draft_settle_seconds'. Meanwhile the other tools refuse to open that draft. A whole number, 0 to 900. test_accents.py prints how long your mailbox takes.",
+  "draft_ready_wait_seconds": 0,
+  "_draft_settle_seconds": "Optional, default 20. How long a draft must stay unchanged before draft_ready calls it ready. A whole number, 0 to 300.",
+  "draft_settle_seconds": 20,
+
+  "_sent_copy_in_mailbox": "Optional, default true. Sets on every draft the folder for its sent copy (SaveSentMessageFolder) to the Sent Items of the draft's own mailbox, instead of leaving the choice to Outlook. The answer reports it as 'sent_folder'. A real true/false.",
+  "sent_copy_in_mailbox": true,
+
   "_deletion_enabled": "true = delete_mail and delete_event are active (they move to the trash, never delete permanently). false or absent = disabled.",
   "deletion_enabled": false,
 

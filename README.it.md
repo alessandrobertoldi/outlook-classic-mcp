@@ -12,13 +12,13 @@ Una volta installato, in Claude desktop o Cowork puoi scrivere cose come "ci son
 
 I nomi degli strumenti e dei parametri sono in inglese (il progetto è pensato per essere usato ovunque); Claude li usa da solo, tu gli parli nella tua lingua.
 
-Strumenti esposti (32):
+Strumenti esposti (33):
 
 | Area | Strumenti |
 |---|---|
 | Stato e cartelle | `outlook_status`, `list_folders`, `create_folder` |
 | Posta | `list_mail`, `search_mail`, `read_mail` (anche con le intestazioni di trasporto per SPF, DKIM, DMARC), `save_attachments`, `save_mail` (.msg con impronta SHA-256), `mark_mail`, `move_mail` |
-| Bozze | `create_draft`, `create_reply_draft` |
+| Bozze | `create_draft`, `create_reply_draft`, `draft_ready` |
 | Calendario | `list_events`, `read_event`, `create_event` (anche serie ricorrenti), `update_event` (intera serie o singola occorrenza) |
 | Rubrica | `search_contacts`, `list_contacts`, `read_contact`, `create_contact`, `update_contact` |
 | Attività | `list_tasks`, `read_task`, `create_task`, `update_task` |
@@ -107,6 +107,9 @@ Per aggiornare: sostituisci i file, rilancia `install.ps1` se sono cambiate le d
 | `attach_folders` | no (nessuna) | cartelle (e sottocartelle) da cui `create_draft` può prendere allegati; assente = nessun allegato; tienile separate da `save_folders` |
 | `draft_font.family`, `draft_font.size_pt`, `draft_font.apply_to_html` | no (`Aptos, Arial, Helvetica, sans-serif`, 12, true) | carattere del testo che il connettore scrive nelle bozze (bozze nuove e testo nuovo delle risposte; mai l'originale citato). Nelle bozze HTML viene aggiunto solo agli elementi di blocco il cui stile in linea non imposta un carattere, e per niente quando l'HTML porta un suo foglio di stile; `<pre>` non viene toccato. I nomi dei caratteri sono parole semplici, la dimensione va da 6 a 36 punti, l'interruttore è un vero true/false: qualsiasi altro valore ferma il connettore all'avvio |
 | `utf8_marker` | no (true) | aggiunge un carattere invisibile (spazio a larghezza zero, U+200B) dopo il testo che il connettore scrive in una bozza. Outlook, quando sceglie da solo la codifica dei messaggi in uscita, salva la bozza in una pagina di codice vecchia ogni volta che il testo ci sta, e alcuni server di posta ne rovinano poi le lettere accentate durante la sincronizzazione; un carattere che nessuna pagina di codice vecchia contiene fa salvare a Outlook in UTF-8. Mettere false solo se in Outlook la codifica preferita dei messaggi in uscita è UTF-8 e la scelta automatica è spenta. Un vero true/false |
+| `draft_ready_wait_seconds` | no (0 = spento) | per le caselle che un connettore di sincronizzazione tiene allineate con un server di posta. Una bozza scritta dal connettore viene caricata sul server e restituita poco dopo; se nel frattempo è aperta, cambia sotto la finestra aperta (`MAPI_E_OBJECT_CHANGED` per i componenti aggiuntivi che ci lavorano). Sopra 0, una bozza nuova risponde `"ready": false` e l'agente chiama `draft_ready(id)` finché non è true: sincronizzazione vista, oppure passati questi secondi, e nessun cambiamento per `draft_settle_seconds`. Nel frattempo gli altri strumenti rifiutano di aprire quella bozza. Da 0 a 900; `test_accents.py` stampa quanto impiega la propria casella |
+| `draft_settle_seconds` | no (20) | per quanto tempo la bozza deve restare ferma prima che `draft_ready` la dica pronta. Da 0 a 300 |
+| `sent_copy_in_mailbox` | no (true) | imposta la cartella della copia inviata (`SaveSentMessageFolder`) sulla Posta inviata della casella della bozza. Riportata come `sent_folder`. Un vero true/false |
 | `deletion_enabled` | no (false) | attiva `delete_mail` e `delete_event` |
 | `alert.sender`, `alert.recipient`, `alert.subject_prefix`, `alert.max_per_hour` | no | mittente (un account di Outlook) e unico destinatario di `send_alert`, prefisso dell'oggetto, limite orario (10); senza la sezione, l'invio è sempre rifiutato |
 | `courtesy_pause_ms`, `pause_every_items` | no (10, 3) | pause durante le letture lunghe per lasciare respirare la finestra di Outlook; rilette al volo senza riavvio |

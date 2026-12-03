@@ -71,7 +71,7 @@ from mcp.types import ToolAnnotations
 # Configuration
 # ----------------------------------------------------------------------------
 
-__version__ = "1.1.1"
+__version__ = "1.2.0"
 
 # The configuration lives in config.json, next to this file (or in the file named by the environment variable
 # OUTLOOK_CLASSIC_MCP_CONFIG, used by the unit tests). Without it the server stops with a clear message:
@@ -214,6 +214,31 @@ if not isinstance(UTF8_MARKER_ON, bool):
     sys.stderr.write('outlook-classic-mcp: config.json: "utf8_marker" must be true or false (without quotes).\n')
     sys.exit(1)
 UTF8_MARKER = "&#8203;"
+
+# Draft readiness. A draft written through COM into a mailbox that a sync connector keeps aligned with a mail server
+# is uploaded and then handed back by the server a little later: the item changes under the feet of whoever has it
+# open, and an add-in working on that window can then fail with MAPI_E_OBJECT_CHANGED (0x80040109).
+# With "draft_ready_wait_seconds" > 0 a new draft is answered with "ready": false and the agent calls draft_ready(id)
+# until the item has stopped changing: synchronisation seen (or the wait elapsed) and nothing changed for
+# "draft_settle_seconds". Until then the other tools refuse to open that draft. 0 (default) = off, as before.
+def _config_seconds(key: str, default: int, top: int) -> int:
+    v = CONFIG.get(key, default)
+    if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= top:
+        sys.stderr.write(f'outlook-classic-mcp: config.json: "{key}" must be a whole number between 0 and {top}.\n')
+        sys.exit(1)
+    return v
+
+
+DRAFT_READY_WAIT = _config_seconds("draft_ready_wait_seconds", 0, 900)
+DRAFT_SETTLE = _config_seconds("draft_settle_seconds", 20, 300)
+
+# Sent copy. Outlook normally files the sent copy in the Sent Items of the sending account, but not always (seen: the
+# default store instead). With "sent_copy_in_mailbox": true (default) the draft carries SaveSentMessageFolder = the
+# Sent Items of its own mailbox. The answer reports the folder actually set ("sent_folder"), or null.
+SENT_COPY_IN_MAILBOX = CONFIG.get("sent_copy_in_mailbox", True)
+if not isinstance(SENT_COPY_IN_MAILBOX, bool):
+    sys.stderr.write('outlook-classic-mcp: config.json: "sent_copy_in_mailbox" must be true or false (without quotes).\n')
+    sys.exit(1)
 
 try:
     DRAFT_FONT_FAMILY, DRAFT_FONT_SIZE, DRAFT_FONT_ON_HTML = parse_draft_font(CONFIG.get("draft_font"))
@@ -452,6 +477,31 @@ def drafts(store):
     return default_folder(store, 16, "Drafts", "Bozze", "Entwürfe", "Brouillons", "Borradores")
 
 
+def sent_items(store):
+    return default_folder(store, 5, "Sent Items", "Posta inviata", "Gesendete Elemente", "Éléments envoyés",
+                          "Elementos enviados")
+
+
+def set_sent_folder(item, store) -> None:
+    """Asks Outlook to file the sent copy in the Sent Items of the draft's own mailbox (see SENT_COPY_IN_MAILBOX).
+    Best effort and before the draft is written, so it costs no extra save; a store without Sent Items is skipped."""
+    if not SENT_COPY_IN_MAILBOX:
+        return
+    try:
+        item.SaveSentMessageFolder = sent_items(store)
+    except Exception as e:  # noqa: BLE001
+        log.warning("could not set the sent-copy folder on a draft (%s)", type(e).__name__)
+
+
+def sent_folder_of(item) -> str | None:
+    """Path of the folder the sent copy will go to, as read back from the item; None when it is not set/readable."""
+    try:
+        f = item.SaveSentMessageFolder
+        return f.FolderPath if f is not None else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def calendar(store, name: str | None):
     """The store's Calendar (default folder 9) or, with 'name', another calendar reached by path. Refuses any folder
     that is not a calendar folder: an event must never end up in Drafts or in a mail folder (some servers would turn
@@ -507,9 +557,31 @@ def account_for_store(store):
     return None
 
 
-def item_by_id(id_: str, mailbox: str | None):
+# Drafts this server has just written and that may still be synchronising (see DRAFT_READY_WAIT). Key: EntryID in
+# upper case. Touched only from the COM thread.
+SETTLING: dict[str, dict[str, Any]] = {}
+PR_CHANGE_KEY = "http://schemas.microsoft.com/mapi/proptag/0x65E20102"
+
+
+def _mono() -> float:
+    return time.monotonic()
+
+
+def _settling_blocks(id_: str) -> bool:
+    """True while a draft created by this server must be left alone: registered, not yet declared ready, and still
+    inside the longest time the readiness check can take (so a draft nobody asks about is not locked for ever)."""
+    rec = SETTLING.get((id_ or "").upper())
+    return bool(rec and rec["known"] and not rec["ready"]
+                and _mono() - rec["created"] < DRAFT_READY_WAIT + 2 * DRAFT_SETTLE)
+
+
+def item_by_id(id_: str, mailbox: str | None, settling_ok: bool = False):
     """From the id (EntryID) returned by the listings to the Outlook object (mail, event, contact...). Also returns
     the Store, needed by callers that must find the Drafts or the trash of the same mailbox."""
+    if not settling_ok and _settling_blocks(id_):
+        raise ValueError("This draft was created moments ago and the mail server may still be synchronising it: it "
+                         "must not be read, changed, moved or deleted yet. Call draft_ready(id) until it answers "
+                         "\"ready\": true (its answer includes the text of the draft, so no read_mail is needed).")
     store = store_from_alias(mailbox)
     try:
         item = ns().GetItemFromID(id_, store.StoreID)
@@ -979,6 +1051,81 @@ def stored_encoding(item) -> dict[str, Any]:
         out["warning"] = (f"Outlook stored this draft in code page {cp}, not in UTF-8. With some mail servers accented "
                           "letters of such a draft are corrupted after synchronisation: read the draft again in a "
                           "minute before telling the user it is ready, or set \"utf8_marker\": true in config.json.")
+    return out
+
+
+def _draft_state(item) -> dict[str, Any]:
+    """What changes on a draft when the mail server synchronises it: change key, modification time, size, sender."""
+    def g(fn, default: Any = ""):
+        try:
+            return fn()
+        except Exception:  # noqa: BLE001
+            return default
+    ck = g(lambda: item.PropertyAccessor.GetProperty(PR_CHANGE_KEY))
+    if isinstance(ck, (bytes, bytearray, memoryview, tuple, list)):
+        ck = g(lambda: bytes(ck).hex(), str(ck))
+    return {"change_key": str(ck or ""), "modified": g(lambda: str(item.LastModificationTime)),
+            "size": g(lambda: int(item.Size), 0), "sender": g(lambda: item.SenderEmailAddress or "")}
+
+
+def _settle_prune() -> None:
+    now = _mono()
+    for k in [k for k, r in SETTLING.items() if now - r["created"] > 3600]:
+        del SETTLING[k]
+
+
+def settle_register(item) -> dict[str, Any]:
+    """Called right after a draft is written. With the readiness wait on, records the draft's state and returns the
+    fields that tell the agent the draft is NOT ready yet; with it off returns nothing (behaviour of 1.1.x)."""
+    if DRAFT_READY_WAIT <= 0:
+        return {}
+    _settle_prune()
+    now, st = _mono(), _draft_state(item)
+    SETTLING[str(item.EntryID).upper()] = {"created": now, "first": st, "last": st, "last_change": now,
+                                           "ready": False, "known": True}
+    return {"ready": False,
+            "next": "NOT ready yet: the mail server may still be synchronising this draft. Call draft_ready(id) until "
+                    "it answers \"ready\": true, and only then tell the user the draft is ready. Do not read, change "
+                    "or delete the draft meanwhile."}
+
+
+def _settle_check(id_: str, mailbox: str | None) -> dict[str, Any]:
+    """One look at a draft (one short COM job): has it stopped changing? See draft_ready."""
+    _settle_prune()
+    key = (id_ or "").upper()
+    try:
+        item, _store = item_by_id(id_, mailbox, settling_ok=True)
+    except ValueError as e:
+        SETTLING.pop(key, None)
+        return {"id": id_, "ready": False, "gone": True,
+                "message": "The draft is no longer where it was created (sent, deleted, moved, or given a new id by "
+                           "the mail server). Look for it in Drafts, Outbox and Sent Items before creating it again, "
+                           f"to avoid a duplicate. {e}"}
+    if int(getattr(item, "Class", 43)) != 43 or bool(getattr(item, "Sent", False)):
+        raise ValueError("The item is not an unsent mail draft.")
+    now, state = _mono(), _draft_state(item)
+    rec = SETTLING.get(key)
+    if rec is None:  # a draft this server does not remember (restart, or the wait was off when it was created)
+        rec = SETTLING[key] = {"created": now, "first": state, "last": state, "last_change": now,
+                               "ready": False, "known": False}
+    elif state != rec["last"]:
+        rec["last"], rec["last_change"] = state, now
+    synced = state != rec["first"] if rec["known"] else bool(state["sender"])
+    age, quiet = now - rec["created"], now - rec["last_change"]
+    ready = quiet >= DRAFT_SETTLE and (synced or age >= (DRAFT_READY_WAIT or 60))
+    out: dict[str, Any] = {"id": id_, "ready": ready, "sync_observed": bool(synced),
+                           "seconds_since_created": int(age), "seconds_unchanged": int(quiet)}
+    if not ready:
+        out["next"] = ("Not ready yet: call draft_ready again. Do not read, change or delete the draft meanwhile, "
+                       "and do not tell the user it is ready.")
+        return out
+    rec["ready"] = True
+    out.update({"subject": item.Subject or "", "encoding": stored_encoding(item), "sent_folder": sent_folder_of(item),
+                "text": str(item.Body or "")[:4000]})
+    if not synced:
+        out["note"] = ("No synchronisation of this draft was observed within the configured wait: either this mailbox "
+                       "does not synchronise Drafts, or the synchronisation is slower than the wait.")
+    log.info("draft ready after %d s (sync observed: %s, unchanged for %d s)", int(age), bool(synced), int(quiet))
     return out
 
 
@@ -1730,11 +1877,14 @@ async def create_draft(subject: str, body: str, to: str = "", cc: str = "", mail
             files.append(pp.resolve())
         for pp in files:
             m.Attachments.Add(str(pp))
+        set_sent_folder(m, store)
         m.Save()
+        pending = settle_register(m)
         audit("create_draft", mailbox=mailbox or DEFAULT_MAILBOX, id=m.EntryID, subject=subject, to=to, cc=cc,
-              recipients=rows, attachments=[str(x) for x in files])
+              recipients=rows, attachments=[str(x) for x in files], sent_folder=sent_folder_of(m))
         return {"id": m.EntryID, "folder": fold.FolderPath, "subject": subject, "to": to, "cc": cc,
-                "recipients": rows, "recipients_resolved": True, "encoding": stored_encoding(m), "sent": False}
+                "recipients": rows, "recipients_resolved": True, "encoding": stored_encoding(m),
+                "sent_folder": sent_folder_of(m), "sent": False, **pending}
     return await com(f)
 
 
@@ -1758,12 +1908,35 @@ async def create_reply_draft(id: str, body: str, mailbox: str | None = None, rep
             r, rows, placement = _build_reply(item, store, body, reply_all, mailbox or DEFAULT_MAILBOX, id)
         finally:
             restore_unread(item, was_unread)
+        pending = settle_register(r)
         audit("create_reply_draft", mailbox=mailbox or DEFAULT_MAILBOX, original_id=id, id=r.EntryID, recipients=rows,
-              placement=placement)
+              placement=placement, sent_folder=sent_folder_of(r))
         return {"id": r.EntryID, "folder": r.Parent.FolderPath, "subject": r.Subject, "to": r.To, "cc": r.CC,
                 "recipients": rows, "recipients_resolved": True, "placement": placement,
-                "encoding": stored_encoding(r), "sent": False}
+                "encoding": stored_encoding(r), "sent_folder": sent_folder_of(r), "sent": False, **pending}
     return await com(f)
+
+
+@mcp.tool(annotations=RO)
+async def draft_ready(id: str, mailbox: str | None = None, wait_seconds: int = 25) -> dict:
+    """Tells whether a draft created by create_draft or create_reply_draft can be handed to the user: the mail
+    server has synchronised it and it has stopped changing. Call it after every draft that answered "ready": false,
+    again and again until it answers "ready": true; only then tell the user the draft is ready. Each call waits at
+    most 'wait_seconds' (0 to 30) and never blocks Outlook. The ready answer carries the text of the draft and its
+    encoding, so the draft does not have to be read with read_mail. "gone": true means the draft is no longer there
+    (sent, deleted, moved): look for it before creating it again."""
+    require_phase(2)
+    try:
+        wait = max(0, min(int(wait_seconds), 30))
+    except (TypeError, ValueError):
+        wait = 25
+    deadline = _mono() + wait
+    while True:
+        out = await com(lambda: _settle_check(id, mailbox))
+        left = deadline - _mono()
+        if out.get("ready") or out.get("gone") or left <= 0:
+            return out
+        await asyncio.sleep(min(5.0, max(0.2, left)))
 
 
 def _discard(item) -> bool:
@@ -1832,6 +2005,7 @@ def _build_reply(item, store, body: str, reply_all: bool, mailbox: str = "", ori
     acc = account_for_store(store)
     if acc is not None:
         r.SendUsingAccount = acc  # the reply leaves from the mailbox that received the mail, not from the default one
+    set_sent_folder(r, store)
 
     try:
         expected = reply_recipients(r)
@@ -1900,6 +2074,7 @@ def _build_reply(item, store, body: str, reply_all: bool, mailbox: str = "", ori
         r.SendUsingAccount = acc
         dirty = True
     if dirty:
+        log.info("reply draft: second write after the move (recipients or sending account had to be put right)")
         r.Save()
     rows = recipient_rows(r)
     problem = recipients_problem(rows, expected)

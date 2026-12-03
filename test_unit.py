@@ -730,16 +730,191 @@ class Config(unittest.TestCase):
         self.assertIn("not configured", str(c.exception))
 
 
+class _FakeAccessor:
+    def __init__(self, item):
+        self._item = item
+
+    def GetProperty(self, _name):
+        return self._item.change_key
+
+
+class _FakeDraft:
+    """A saved draft as the readiness check sees it. sync() does what a mail server's synchronisation does to it."""
+    Class, Sent, InternetCodepage, Subject, Body = 43, False, 65001, "Hello", "Citt\u00e0 gi\u00e0 pi\u00f9"
+
+    def __init__(self, eid="ab12"):
+        self.EntryID, self.change_key, self.Size, self.SenderEmailAddress = eid, b"\x01", 1000, ""
+        self.LastModificationTime = "2026-12-03 10:00:00"
+        self.PropertyAccessor = _FakeAccessor(self)
+
+    def sync(self, n=1):
+        self.change_key, self.Size, self.SenderEmailAddress = bytes([1 + n]), 1000 + 100 * n, "me@example.com"
+
+
+class DraftReadiness(unittest.TestCase):
+    """draft_ready: a draft is handed over only when the mail server has synchronised it and it has stopped changing;
+    until then the other tools refuse to open it."""
+    def setUp(self):
+        self.keep = (server.DRAFT_READY_WAIT, server.DRAFT_SETTLE, server._mono, server.item_by_id)
+        server.DRAFT_READY_WAIT, server.DRAFT_SETTLE = 120, 20
+        self.now = 1000.0
+        server._mono = lambda: self.now
+        self.item = _FakeDraft()
+        self.real_item_by_id = server.item_by_id
+        server.item_by_id = lambda id_, mailbox, settling_ok=False: (self.item, object())
+        server.SETTLING.clear()
+
+    def tearDown(self):
+        server.DRAFT_READY_WAIT, server.DRAFT_SETTLE, server._mono, server.item_by_id = self.keep
+        server.SETTLING.clear()
+
+    def check(self):
+        return server._settle_check(self.item.EntryID, None)
+
+    def test_off_by_default_nothing_changes(self):
+        self.assertEqual(self.keep[0], 0)  # the test config sets nothing: the default is off
+        server.DRAFT_READY_WAIT = 0
+        self.assertEqual(server.settle_register(self.item), {})
+        self.assertEqual(server.SETTLING, {})
+        self.assertFalse(server._settling_blocks(self.item.EntryID))
+
+    def test_ready_only_after_sync_and_quiet(self):
+        first = server.settle_register(self.item)
+        self.assertIs(first["ready"], False)
+        self.assertIn("draft_ready", first["next"])
+        self.assertTrue(server._settling_blocks("AB12") and server._settling_blocks("ab12"))  # id in any case
+        self.assertFalse(self.check()["ready"])
+        self.now += 30
+        self.assertFalse(self.check()["ready"])          # 30 s of silence, but no synchronisation seen yet
+        self.item.sync()
+        r = self.check()
+        self.assertTrue(r["sync_observed"] and not r["ready"])   # just changed: not quiet yet
+        self.assertIn("next", r)
+        self.now += 19
+        self.assertFalse(self.check()["ready"])
+        self.now += 1
+        r = self.check()
+        self.assertTrue(r["ready"] and r["sync_observed"])
+        self.assertEqual((r["seconds_since_created"], r["seconds_unchanged"]), (50, 20))
+        self.assertEqual(r["text"], _FakeDraft.Body)
+        self.assertTrue(r["encoding"]["utf8"])
+        self.assertNotIn("note", r)
+        self.assertFalse(server._settling_blocks("ab12"))  # handed over: the other tools may open it again
+
+    def test_a_draft_that_keeps_changing_is_not_ready(self):
+        server.settle_register(self.item)
+        for n in range(1, 6):
+            self.now += 15
+            self.item.sync(n)
+            self.assertFalse(self.check()["ready"], n)
+        self.now += 20
+        self.assertTrue(self.check()["ready"])
+
+    def test_without_sync_ready_only_when_the_wait_is_over(self):
+        server.settle_register(self.item)
+        self.now += 119
+        self.assertFalse(self.check()["ready"])
+        self.now += 1
+        r = self.check()
+        self.assertTrue(r["ready"] and not r["sync_observed"])
+        self.assertIn("No synchronisation", r["note"])
+
+    def test_gone(self):
+        server.settle_register(self.item)
+
+        def missing(id_, mailbox, settling_ok=False):
+            raise ValueError("Item not found")
+        server.item_by_id = missing
+        r = self.check()
+        self.assertTrue(r["gone"] and not r["ready"])
+        self.assertIn("duplicate", r["message"])
+        self.assertEqual(server.SETTLING, {})
+
+    def test_sent_item_is_refused(self):
+        self.item.Sent = True
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_unknown_draft_judged_by_sender_and_quiet(self):
+        self.assertFalse(self.check()["ready"])           # never registered: observed from now on
+        self.assertFalse(server._settling_blocks("ab12"))  # and never locked
+        self.item.sync()
+        self.now += 5
+        self.assertFalse(self.check()["ready"])
+        self.now += 20
+        self.assertTrue(self.check()["ready"])
+
+    def test_other_tools_refuse_a_settling_draft_then_the_lock_expires(self):
+        server.settle_register(self.item)
+        with self.assertRaises(ValueError) as cm:
+            self.real_item_by_id("ab12", None)            # what read_mail, delete_mail, move_mail... go through
+        self.assertIn("draft_ready", str(cm.exception))
+        self.now += 120 + 2 * 20
+        self.assertFalse(server._settling_blocks("ab12"))  # nobody asked: not locked for ever
+
+    def test_tool_single_look_and_bounded_wait(self):
+        server.settle_register(self.item)
+        r = asyncio.run(server.draft_ready("ab12", wait_seconds=0))
+        self.assertFalse(r["ready"])
+        self.item.sync()
+        asyncio.run(server.draft_ready("ab12", wait_seconds=0))
+        self.now += 20
+        r = asyncio.run(server.draft_ready("ab12", wait_seconds=999))   # capped, and returns at once when ready
+        self.assertTrue(r["ready"])
+
+    def test_registry_is_pruned(self):
+        server.settle_register(self.item)
+        self.now += 3601
+        server._settle_prune()
+        self.assertEqual(server.SETTLING, {})
+
+
+class SentCopyFolder(unittest.TestCase):
+    def setUp(self):
+        self.keep = server.SENT_COPY_IN_MAILBOX
+
+    def tearDown(self):
+        server.SENT_COPY_IN_MAILBOX = self.keep
+
+    def test_set_to_the_sent_items_of_the_same_store(self):
+        class Sent:
+            FolderPath = "\\\\Work Mailbox\\Sent Items"
+
+        class Store:
+            def GetDefaultFolder(self, code):
+                assert code == 5
+                return Sent
+        m = _FakeMail()
+        server.set_sent_folder(m, Store())
+        self.assertIs(m.SaveSentMessageFolder, Sent)
+        self.assertEqual(server.sent_folder_of(m), Sent.FolderPath)
+
+    def test_switched_off_or_no_sent_items(self):
+        m = _FakeMail()
+        server.set_sent_folder(m, _FakeStore("X"))        # a store without Sent Items: skipped, no error
+        self.assertIsNone(server.sent_folder_of(m))
+        server.SENT_COPY_IN_MAILBOX = False
+
+        class Store:
+            def GetDefaultFolder(self, code):
+                raise AssertionError("must not be asked")
+        server.set_sent_folder(m, Store())
+        self.assertIsNone(server.sent_folder_of(m))
+
+    def test_reply_is_still_written_once(self):
+        self.assertTrue(server.SENT_COPY_IN_MAILBOX)       # default on: the reply tests above ran with it
+
+
 class ToolInventory(unittest.TestCase):
     def test_tools(self):
         tools = asyncio.run(server.mcp.list_tools())
         names = {t.name for t in tools}
-        self.assertEqual(len(tools), 32, sorted(names))
+        self.assertEqual(len(tools), 33, sorted(names))
         for n in ("outlook_status", "list_mail", "read_mail", "save_mail", "save_attachments", "create_draft",
-                  "create_reply_draft", "send_alert", "delete_mail", "delete_event", "move_mail", "update_contact"):
+                  "create_reply_draft", "draft_ready", "send_alert", "delete_mail", "delete_event", "move_mail", "update_contact"):
             self.assertIn(n, names)
         ann = {t.name: t.annotations for t in tools}
-        self.assertTrue(ann["read_mail"].read_only_hint)
+        self.assertTrue(ann["read_mail"].read_only_hint and ann["draft_ready"].read_only_hint)
         self.assertTrue(ann["delete_mail"].destructive_hint and ann["delete_event"].destructive_hint)
         self.assertTrue(ann["update_contact"].destructive_hint and ann["move_mail"].destructive_hint)
         self.assertTrue(ann["send_alert"].open_world_hint and ann["create_draft"].open_world_hint)
